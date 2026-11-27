@@ -233,6 +233,14 @@ def update_merchant_name(merchant_id: int, name: str):
         (str(name), int(merchant_id)),
     )
 
+def update_merchant_position(merchant_id: int, x: float, z: float):
+    """Koordinatı henüz bilinmeyen (0,0) satırlara satıcının konumunu yazar."""
+    queue_execute(
+        "UPDATE market_items SET merchant_x = ?, merchant_z = ? "
+        "WHERE merchant_id = ? AND merchant_x = 0 AND merchant_z = 0",
+        (float(x), float(z), int(merchant_id)),
+    )
+
 def load_merchant_names() -> dict:
     """Veritabanında daha önce öğrenilmiş merchant_id -> isim eşleşmelerini döner."""
     names = {}

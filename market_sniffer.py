@@ -59,6 +59,19 @@ MERCHANT_NAMES = {}                      # merchant_id -> isim
 RECENT_SERVER_PACKETS = deque(maxlen=4000)
 RECENT_CLIENT_PACKETS = deque(maxlen=30)
 
+# Etraftaki karakter kayıtları (isim + koordinat) 0x16 / 0x07 paketlerinde gelir.
+# Bunlar genel tamponda hızla kaybolduğu için ayrı ve daha uzun bir tamponda tutulur.
+USERIN_OPCODES = (0x07, 0x16)
+USERIN_PACKETS = deque(maxlen=400)
+
+# Koordinatlar: paketlerde [x:u16][z:u16][y:u16] olarak, 10 ile çarpılmış tutulur.
+# Kendi konumumuz istemcinin hareket paketinden (0x06) okunur. İstemci paketleri
+# [sıra:1][opcode:1]... biçimindedir.
+MERCHANT_POS = {}            # merchant_id -> (x, z)
+OWN_POS = None               # (x, z)
+POS_SEARCH_RANGE = 60.0      # satıcı, tıklama anında bize en fazla bu kadar uzakta olabilir
+POS_SEARCH_BYTES = 96        # isimden sonra koordinatın aranacağı bayt aralığı
+
 # Teşhis Modu (--debug): tezgaha tıklanınca satıcı ID'sinin geçtiği son paketleri
 # sniffer_debug.log dosyasına döker. Koordinat/isim alanlarının yerini bulmak için.
 DEBUG_MODE = "--debug" in sys.argv
@@ -183,20 +196,54 @@ def _valid_name(raw: bytes) -> str:
         return ""
     return txt if _NAME_RE.match(txt) else ""
 
-def _name_at(pkt: bytes, pos: int) -> str:
-    """pos konumunda [len:1][isim] veya [len:2][isim] biçiminde bir ad arar."""
+def _name_at(pkt: bytes, pos: int):
+    """pos konumunda [len:1][isim] veya [len:2][isim] arar. (isim, isim_sonu) döner."""
     if pos >= len(pkt):
-        return ""
+        return "", pos
     n = pkt[pos]
     if 3 <= n <= 21 and pos + 1 + n <= len(pkt):
         name = _valid_name(pkt[pos + 1:pos + 1 + n])
         if name:
-            return name
+            return name, pos + 1 + n
     if pos + 2 <= len(pkt):
         n = pkt[pos] | (pkt[pos + 1] << 8)
         if 3 <= n <= 21 and pos + 2 + n <= len(pkt):
-            return _valid_name(pkt[pos + 2:pos + 2 + n])
-    return ""
+            name = _valid_name(pkt[pos + 2:pos + 2 + n])
+            if name:
+                return name, pos + 2 + n
+    return "", pos
+
+def _pos_after(pkt: bytes, start: int, own):
+    """İsim sonrasındaki baytlarda, kendi konumumuza yakın bir [x:u16][z:u16] çifti arar."""
+    if not own:
+        return None
+    ox, oz = own
+    end = min(len(pkt) - 4, start + POS_SEARCH_BYTES)
+    for j in range(start, end + 1):
+        x = (pkt[j] | (pkt[j + 1] << 8)) / 10.0
+        z = (pkt[j + 2] | (pkt[j + 3] << 8)) / 10.0
+        if x > 0 and z > 0 and abs(x - ox) <= POS_SEARCH_RANGE and abs(z - oz) <= POS_SEARCH_RANGE:
+            return (x, z)
+    return None
+
+def update_own_position(client_pkt: bytes):
+    """İstemci hareket paketinden ([sıra][0x06][x:u16][z:u16][y:u16]...) kendi konumumuzu okur."""
+    global OWN_POS
+    if len(client_pkt) >= 8 and client_pkt[1] == 0x06:
+        x = struct.unpack('<H', client_pkt[2:4])[0] / 10.0
+        z = struct.unpack('<H', client_pkt[4:6])[0] / 10.0
+        if x > 0 and z > 0:
+            OWN_POS = (x, z)
+
+def remember_merchant_pos(merchant_id: int, pos, source: str = ""):
+    if not merchant_id or not pos:
+        return
+    if MERCHANT_POS.get(merchant_id) == pos:
+        return
+    MERCHANT_POS[merchant_id] = pos
+    market_db.update_merchant_position(merchant_id, pos[0], pos[1])
+    if source:
+        print(f"{C_GRAY}[KONUM] #{merchant_id} -> X {pos[0]:.1f}, Z {pos[1]:.1f} ({source}){C_RESET}", flush=True)
 
 def remember_merchant_name(merchant_id: int, name: str, source: str = ""):
     """ID -> isim eşleşmesini kaydeder ve DB'deki yer tutucu isimleri günceller."""
@@ -228,7 +275,11 @@ def dump_merchant_debug(merchant_id: int, stall_packet: bytes, now_str: str):
         "--- ID'nin geçtiği son sunucu paketleri (en yeni önce, en fazla 15) ---",
     ]
     found = 0
-    for age, pkt in enumerate(reversed(RECENT_SERVER_PACKETS)):
+    seen = set()
+    for age, pkt in enumerate(list(reversed(RECENT_SERVER_PACKETS)) + list(reversed(USERIN_PACKETS))):
+        if id(pkt) in seen:
+            continue
+        seen.add(id(pkt))
         if pkt is stall_packet or (len(pkt) >= 2 and pkt[0] == 0x68 and pkt[1] in (0x05, 0x06)):
             continue
         hits = []
@@ -253,9 +304,11 @@ def dump_merchant_debug(merchant_id: int, stall_packet: bytes, now_str: str):
         lines.append("  (ID hiçbir son pakette bulunamadı)")
 
     lines.append("")
-    lines.append("--- Son istemci -> sunucu paketleri (kendi hareketiniz dahil, en yeni önce) ---")
+    lines.append(f"Kendi konumunuz: {OWN_POS}")
+    lines.append("--- Son istemci -> sunucu paketleri (ilk bayt sıra no, ikincisi opcode; en yeni önce) ---")
     for pkt in list(reversed(RECENT_CLIENT_PACKETS))[:15]:
-        lines.append(f"  opcode 0x{pkt[0]:02X} | {len(pkt):4d} bayt | {_hex(pkt[:32])}{' ...' if len(pkt) > 32 else ''}")
+        op = pkt[1] if len(pkt) > 1 else 0
+        lines.append(f"  opcode 0x{op:02X} | {len(pkt):4d} bayt | {_hex(pkt[:32])}{' ...' if len(pkt) > 32 else ''}")
     lines.append("")
 
     try:
@@ -265,20 +318,29 @@ def dump_merchant_debug(merchant_id: int, stall_packet: bytes, now_str: str):
     except Exception as e:
         print(f"{C_RED}[TEŞHİS] Log yazılamadı: {e}{C_RESET}", flush=True)
 
-def find_merchant_name(merchant_id: int) -> str:
-    """Satıcı adını önbellekten, yoksa son sunucu paketlerinde ID'yi arayarak bulur."""
-    if merchant_id in MERCHANT_NAMES:
-        return MERCHANT_NAMES[merchant_id]
+def _candidate_packets():
+    yield from reversed(USERIN_PACKETS)
+    yield from reversed(RECENT_SERVER_PACKETS)
+
+def lookup_merchant(merchant_id: int):
+    """Satıcının adını ve koordinatını bulur. (isim, (x, z) veya None) döner.
+
+    Sunucu paketlerinde [id:u32][len][isim] kaydı aranır; koordinat, isimden sonraki
+    baytlarda tıklama anındaki kendi konumumuza yakın [x:u16][z:u16] çifti olarak okunur.
+    """
+    name = MERCHANT_NAMES.get(merchant_id, "")
+    pos = None
     if merchant_id <= 0:
-        return ""
+        return name, pos
+    own = OWN_POS
 
     needles = [struct.pack('<I', merchant_id)]
     if merchant_id <= 0xFFFF:
         needles.append(struct.pack('<H', merchant_id))
 
-    for pkt in reversed(RECENT_SERVER_PACKETS):
+    for pkt in _candidate_packets():
         if len(pkt) >= 2 and pkt[0] == 0x68 and pkt[1] in (0x05, 0x06):
-            continue  # tezgah paketinin kendisi isim içermez
+            continue  # tezgah paketinin kendisi isim/koordinat içermez
         for needle in needles:
             start = 0
             while True:
@@ -288,12 +350,25 @@ def find_merchant_name(merchant_id: int) -> str:
                 after = idx + len(needle)
                 # ID'den hemen sonra veya 1-2 baytlık bir bayraktan sonra isim
                 for gap in (0, 1, 2):
-                    name = _name_at(pkt, after + gap)
-                    if name:
-                        remember_merchant_name(merchant_id, name, f"opcode 0x{pkt[0]:02X}")
-                        return name
+                    rec_name, name_end = _name_at(pkt, after + gap)
+                    if not rec_name:
+                        continue
+                    src = f"opcode 0x{pkt[0]:02X}"
+                    if not name:
+                        name = rec_name
+                        remember_merchant_name(merchant_id, name, src)
+                    if pos is None and rec_name == name:
+                        pos = _pos_after(pkt, name_end, own)
+                        if pos:
+                            remember_merchant_pos(merchant_id, pos, src)
+                    break
+                if name and pos:
+                    return name, pos
                 start = idx + 1
-    return ""
+    return name, pos
+
+def find_merchant_name(merchant_id: int) -> str:
+    return lookup_merchant(merchant_id)[0]
 
 def lzf_decompress(data: bytes, expected_len: int) -> bytes:
     """Knight Online LibLZF Açıcı (sub_87D510)."""
@@ -521,8 +596,8 @@ def parse_menissiah_supermarket(data: bytes, direction: str, now_str: str, serve
                             "durability": 100,
                             "server_channel": server_channel,
                             "location_name": "Moradon",
-                            "merchant_x": 0.0,
-                            "merchant_z": 0.0,
+                            "merchant_x": MERCHANT_POS.get(seller_id, (0.0, 0.0))[0],
+                            "merchant_z": MERCHANT_POS.get(seller_id, (0.0, 0.0))[1],
                         })
 
             if parsed_items:
@@ -562,11 +637,19 @@ def parse_merchant(data: bytes, direction: str, now_str: str, server_channel: st
                 seller_id = struct.unpack('<I', data[offset:offset + 4])[0]; offset += 4
                 if DEBUG_MODE:
                     dump_merchant_debug(seller_id, data, now_str)
-                seller_name = find_merchant_name(seller_id)
+                seller_name, seller_pos = lookup_merchant(seller_id)
                 if not seller_name:
                     seller_name = f"Merchant_{seller_id}"
                     print(f"{C_YELLOW}[İSİM] #{seller_id} için isim bulunamadı. Satıcıya yaklaşıp "
                           f"tekrar tıklayın veya Menissiah listesini açın.{C_RESET}", flush=True)
+                if not seller_pos:
+                    seller_pos = MERCHANT_POS.get(seller_id)
+                if not seller_pos and OWN_POS:
+                    # Kesin konum bulunamadı: tezgaha tıklayabildiğimize göre satıcı yakınımızda
+                    seller_pos = OWN_POS
+                    print(f"{C_YELLOW}[KONUM] #{seller_id} için kesin konum bulunamadı, kendi konumunuz "
+                          f"yaklaşık olarak yazılıyor: X {OWN_POS[0]:.1f}, Z {OWN_POS[1]:.1f}{C_RESET}", flush=True)
+                mx, mz = seller_pos if seller_pos else (0.0, 0.0)
                 mtype = "SELL" if sub_type == 5 else "BUY"
 
                 # Aynı tezgaha tekrar tıklanınca satırlar çoğalmasın
@@ -597,12 +680,13 @@ def parse_merchant(data: bytes, direction: str, now_str: str, server_channel: st
                             "durability": dur,
                             "server_channel": server_channel,
                             "location_name": "Moradon",
-                            "merchant_x": 0.0,
-                            "merchant_z": 0.0,
+                            "merchant_x": mx,
+                            "merchant_z": mz,
                         })
 
                 if stall_items:
-                    print(f"\n{C_BOLD}{C_GREEN}🏪 PAZAR TEZGAHI AÇILDI: {seller_name} ({mtype}) | {len(stall_items)} Eşya{C_RESET}")
+                    print(f"\n{C_BOLD}{C_GREEN}🏪 PAZAR TEZGAHI AÇILDI: {seller_name} ({mtype}) | "
+                          f"{len(stall_items)} Eşya | Konum: {mx:.1f}, {mz:.1f}{C_RESET}")
                     for s_num, iname, cnt, prc in stall_items:
                         print(f"  Slot {s_num:02d}: {iname} x{cnt} | {prc:,} Coin")
                     return True
@@ -675,12 +759,18 @@ def process_single_packet(packet: bytes, direction: str, now_str: str, server_ch
         except Exception:
             pass
 
-    # Satıcı isim çözümlemesi için son sunucu paketlerini sakla
+    # İstemci paketleri [sıra:1][opcode:1]... biçimindedir: yalnızca kendi konumumuzu okuruz.
     if "CLIENT -> SERVER" in direction:
+        update_own_position(decrypted)
         if DEBUG_MODE:
             RECENT_CLIENT_PACKETS.append(bytes(decrypted))
-    else:
-        RECENT_SERVER_PACKETS.append(bytes(decrypted))
+        return
+
+    # Satıcı isim/konum çözümlemesi için sunucu paketlerini sakla
+    pkt_copy = bytes(decrypted)
+    RECENT_SERVER_PACKETS.append(pkt_copy)
+    if decrypted[0] in USERIN_OPCODES:
+        USERIN_PACKETS.append(pkt_copy)
 
     # 3. Pazar Paketleri (Opcode 0x68)
     if decrypted[0] == 0x68:
