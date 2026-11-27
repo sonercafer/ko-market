@@ -77,6 +77,48 @@ PENDING_POS = set()          # kendi konumumuz bilinmezken tıklanan tezgahlar (
 # sniffer_debug.log dosyasına döker. Koordinat/isim alanlarının yerini bulmak için.
 DEBUG_MODE = "--debug" in sys.argv
 DEBUG_LOG = os.path.join(BASE_DIR, "sniffer_debug.log")
+
+# Arama Modu (--find): verilen sayının geçtiği tüm sunucu paketlerini loglar.
+# Örnek: --find 5230 | --find 5220-5230 | --find 5230,6000
+FIND_MAX_VALUES = 500
+FIND_MAX_HITS_PER_PACKET = 5
+
+def _parse_find_values(argv):
+    if "--find" not in argv:
+        return []
+    i = argv.index("--find")
+    if i + 1 >= len(argv):
+        print("[!] --find için bir değer verin. Örnek: --find 5230 veya --find 5220-5230")
+        sys.exit(2)
+    values = set()
+    try:
+        for part in argv[i + 1].split(","):
+            part = part.strip()
+            if "-" in part:
+                lo, hi = (int(p) for p in part.split("-", 1))
+                if lo > hi:
+                    lo, hi = hi, lo
+                values.update(range(lo, hi + 1))
+            elif part:
+                values.add(int(part))
+    except ValueError:
+        print(f"[!] Geçersiz --find değeri: {argv[i + 1]}")
+        sys.exit(2)
+    values = sorted(v for v in values if 0 < v <= 0xFFFFFFFF)
+    if len(values) > FIND_MAX_VALUES:
+        print(f"[!] --find en fazla {FIND_MAX_VALUES} değer arayabilir (verilen: {len(values)}). Aralığı daraltın.")
+        sys.exit(2)
+    return values
+
+FIND_VALUES = _parse_find_values(sys.argv)
+# Her değerin bayt karşılıkları: 2 baytlık (<= 65535 ise) ve 4 baytlık, little-endian
+FIND_NEEDLES = []
+for _v in FIND_VALUES:
+    if _v <= 0xFFFF:
+        FIND_NEEDLES.append((_v, "u16", struct.pack('<H', _v)))
+    else:
+        FIND_NEEDLES.append((_v, "u32", struct.pack('<I', _v)))
+_FIND_SEEN = set()
 _NAME_RE = re.compile(r"^[0-9A-Za-zÇĞİÖŞÜçğıöşü_\-\[\]\.]{3,21}$")
 
 # Renkler
@@ -378,6 +420,54 @@ def lookup_merchant(merchant_id: int):
                     return name, pos
                 start = idx + 1
     return name, pos
+
+def find_values_in_packet(pkt: bytes, direction: str):
+    """--find modunda, aranan değerlerin geçtiği sunucu paketini loglar."""
+    hits = []
+    for value, label, needle in FIND_NEEDLES:
+        idx = pkt.find(needle)
+        while idx != -1:
+            # 2 baytlık eşleşmenin ardından 00 00 geliyorsa 4 baytlık sayı olabilir
+            width = label
+            if label == "u16" and pkt[idx + 2:idx + 4] == b"\x00\x00":
+                width = "u16/u32"
+            hits.append((idx, value, width))
+            idx = pkt.find(needle, idx + 1)
+    if not hits:
+        return
+
+    # Aynı paket tekrar tekrar gelirse (ör. periyodik durum paketi) bir kez logla
+    key = hash(pkt)
+    if key in _FIND_SEEN:
+        return
+    if len(_FIND_SEEN) > 5000:
+        _FIND_SEEN.clear()
+    _FIND_SEEN.add(key)
+
+    hits.sort()
+    op = pkt[0]
+    lines = [
+        "-" * 100,
+        f"[{datetime.now().strftime('%H:%M:%S')}] ARAMA | opcode 0x{op:02X} | uzunluk {len(pkt)} | {direction}",
+    ]
+    for idx, value, width in hits[:FIND_MAX_HITS_PER_PACKET]:
+        lo = max(0, idx - 16)
+        hi = min(len(pkt), idx + 48)
+        lines.append(f"    {value} ({width}) @ ofset {idx} | bayt {lo}-{hi - 1}:")
+        for row in range(lo, hi, 16):
+            lines.append(f"      {row:5d}: {_hex(pkt[row:min(row + 16, hi)])}")
+    if len(hits) > FIND_MAX_HITS_PER_PACKET:
+        lines.append(f"    ... ve {len(hits) - FIND_MAX_HITS_PER_PACKET} eşleşme daha")
+    lines.append("")
+
+    try:
+        with open(DEBUG_LOG, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except Exception as e:
+        print(f"{C_RED}[ARAMA] Log yazılamadı: {e}{C_RESET}", flush=True)
+        return
+    found = ", ".join(f"{v}@{i}" for i, v, _w in hits[:FIND_MAX_HITS_PER_PACKET])
+    print(f"{C_CYAN}[ARAMA] opcode 0x{op:02X} ({len(pkt)} bayt): {found}{C_RESET}", flush=True)
 
 def find_merchant_name(merchant_id: int) -> str:
     return lookup_merchant(merchant_id)[0]
@@ -785,6 +875,8 @@ def process_single_packet(packet: bytes, direction: str, now_str: str, server_ch
 
     # Satıcı isim/konum çözümlemesi için sunucu paketlerini sakla
     pkt_copy = bytes(decrypted)
+    if FIND_NEEDLES:
+        find_values_in_packet(pkt_copy, direction)
     RECENT_SERVER_PACKETS.append(pkt_copy)
     if decrypted[0] in USERIN_OPCODES:
         USERIN_PACKETS.append(pkt_copy)
@@ -859,6 +951,12 @@ def start_sniffer(interface=None):
     print(f"[*] Menissiah & Pazar Paketleri Dinleniyor...")
     print(f"[*] Önemli İpucu: Karakter seçimine çıkıp tekrar girmeniz veya")
     print(f"    gate'ten geçmeniz durumunda oturum anahtarı otomatik yakalanır.")
+    if FIND_VALUES:
+        shown = f"{FIND_VALUES[0]}-{FIND_VALUES[-1]}" if len(FIND_VALUES) > 3 else ", ".join(map(str, FIND_VALUES))
+        print(f"[*] {C_CYAN}Arama modu açık:{C_RESET} {shown} ({len(FIND_VALUES)} değer) -> "
+              f"{os.path.basename(DEBUG_LOG)}")
+        if any(v < 256 for v in FIND_VALUES):
+            print(f"    {C_YELLOW}Uyarı: 256'dan küçük değerler çok sık geçer, log gereksiz kalabalıklaşabilir.{C_RESET}")
     print(f"[*] Çıkmak için Ctrl+C tuşlarına basabilirsiniz.\n")
 
     cmd = [

@@ -14,7 +14,7 @@ if exist "venv\Scripts\python.exe" (
     set "PY_BIN=python"
 )
 
-%PY_BIN% market_sniffer.py 6
+%PY_BIN% market_sniffer.py 6 %*
 if %errorlevel% neq 0 (
     echo.
     echo [BILGI] Dinleyici sonlandirildi veya bir sorun olustu.
