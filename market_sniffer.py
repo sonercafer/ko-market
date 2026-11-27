@@ -57,6 +57,12 @@ PENDING_KEY_CANDIDATES = defaultdict(list)
 # karakter bilgileri) ID eşleştirerek buluruz.
 MERCHANT_NAMES = {}                      # merchant_id -> isim
 RECENT_SERVER_PACKETS = deque(maxlen=4000)
+RECENT_CLIENT_PACKETS = deque(maxlen=30)
+
+# Teşhis Modu (--debug): tezgaha tıklanınca satıcı ID'sinin geçtiği son paketleri
+# sniffer_debug.log dosyasına döker. Koordinat/isim alanlarının yerini bulmak için.
+DEBUG_MODE = "--debug" in sys.argv
+DEBUG_LOG = os.path.join(BASE_DIR, "sniffer_debug.log")
 _NAME_RE = re.compile(r"^[0-9A-Za-zÇĞİÖŞÜçğıöşü_\-\[\]\.]{3,21}$")
 
 # Renkler
@@ -202,6 +208,62 @@ def remember_merchant_name(merchant_id: int, name: str, source: str = ""):
     market_db.update_merchant_name(merchant_id, name)
     if source:
         print(f"{C_GRAY}[İSİM] #{merchant_id} -> {name} ({source}){C_RESET}", flush=True)
+
+def _hex(b: bytes) -> str:
+    return " ".join(f"{x:02X}" for x in b)
+
+def dump_merchant_debug(merchant_id: int, stall_packet: bytes, now_str: str):
+    """Satıcı ID'sinin geçtiği son sunucu paketlerini ve son istemci paketlerini loglar."""
+    needles = [("u32", struct.pack('<I', merchant_id))]
+    if merchant_id <= 0xFFFF:
+        needles.append(("u16", struct.pack('<H', merchant_id)))
+
+    lines = [
+        "=" * 100,
+        f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] TEZGAH TIKLAMASI | satıcı ID: {merchant_id} "
+        f"(u32 LE: {_hex(needles[0][1])}" + (f", u16 LE: {_hex(needles[1][1])}" if len(needles) > 1 else "") + ")",
+        f"Bilinen isim: {MERCHANT_NAMES.get(merchant_id, '-')}",
+        f"Tezgah paketi ({len(stall_packet)} bayt): {_hex(stall_packet[:64])}{' ...' if len(stall_packet) > 64 else ''}",
+        "",
+        "--- ID'nin geçtiği son sunucu paketleri (en yeni önce, en fazla 15) ---",
+    ]
+    found = 0
+    for age, pkt in enumerate(reversed(RECENT_SERVER_PACKETS)):
+        if pkt is stall_packet or (len(pkt) >= 2 and pkt[0] == 0x68 and pkt[1] in (0x05, 0x06)):
+            continue
+        hits = []
+        for label, needle in needles:
+            idx = pkt.find(needle)
+            while idx != -1:
+                hits.append((idx, label))
+                idx = pkt.find(needle, idx + 1)
+        if not hits:
+            continue
+        found += 1
+        lines.append(f"[#{found}] opcode 0x{pkt[0]:02X} | uzunluk {len(pkt)} | {age} paket önce")
+        for idx, label in sorted(hits)[:4]:
+            lo = max(0, idx - 16)
+            hi = min(len(pkt), idx + 96)
+            lines.append(f"    ID @ ofset {idx} ({label}) | bayt {lo}-{hi - 1}:")
+            for row in range(lo, hi, 16):
+                lines.append(f"      {row:5d}: {_hex(pkt[row:min(row + 16, hi)])}")
+        if found >= 15:
+            break
+    if not found:
+        lines.append("  (ID hiçbir son pakette bulunamadı)")
+
+    lines.append("")
+    lines.append("--- Son istemci -> sunucu paketleri (kendi hareketiniz dahil, en yeni önce) ---")
+    for pkt in list(reversed(RECENT_CLIENT_PACKETS))[:15]:
+        lines.append(f"  opcode 0x{pkt[0]:02X} | {len(pkt):4d} bayt | {_hex(pkt[:32])}{' ...' if len(pkt) > 32 else ''}")
+    lines.append("")
+
+    try:
+        with open(DEBUG_LOG, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        print(f"{C_CYAN}[TEŞHİS] #{merchant_id} için {found} paket {os.path.basename(DEBUG_LOG)} dosyasına yazıldı.{C_RESET}", flush=True)
+    except Exception as e:
+        print(f"{C_RED}[TEŞHİS] Log yazılamadı: {e}{C_RESET}", flush=True)
 
 def find_merchant_name(merchant_id: int) -> str:
     """Satıcı adını önbellekten, yoksa son sunucu paketlerinde ID'yi arayarak bulur."""
@@ -498,6 +560,8 @@ def parse_merchant(data: bytes, direction: str, now_str: str, server_channel: st
                 res = struct.unpack('<H', data[offset:offset + 2])[0]; offset += 2
                 if res != 1: return True
                 seller_id = struct.unpack('<I', data[offset:offset + 4])[0]; offset += 4
+                if DEBUG_MODE:
+                    dump_merchant_debug(seller_id, data, now_str)
                 seller_name = find_merchant_name(seller_id)
                 if not seller_name:
                     seller_name = f"Merchant_{seller_id}"
@@ -612,7 +676,10 @@ def process_single_packet(packet: bytes, direction: str, now_str: str, server_ch
             pass
 
     # Satıcı isim çözümlemesi için son sunucu paketlerini sakla
-    if "SERVER" in direction:
+    if "CLIENT -> SERVER" in direction:
+        if DEBUG_MODE:
+            RECENT_CLIENT_PACKETS.append(bytes(decrypted))
+    else:
         RECENT_SERVER_PACKETS.append(bytes(decrypted))
 
     # 3. Pazar Paketleri (Opcode 0x68)
