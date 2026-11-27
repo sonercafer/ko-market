@@ -71,6 +71,7 @@ MERCHANT_POS = {}            # merchant_id -> (x, z)
 OWN_POS = None               # (x, z)
 POS_SEARCH_RANGE = 60.0      # satıcı, tıklama anında bize en fazla bu kadar uzakta olabilir
 POS_SEARCH_BYTES = 96        # isimden sonra koordinatın aranacağı bayt aralığı
+PENDING_POS = set()          # kendi konumumuz bilinmezken tıklanan tezgahlar (ilk adımda çözülür)
 
 # Teşhis Modu (--debug): tezgaha tıklanınca satıcı ID'sinin geçtiği son paketleri
 # sniffer_debug.log dosyasına döker. Koordinat/isim alanlarının yerini bulmak için.
@@ -234,6 +235,17 @@ def update_own_position(client_pkt: bytes):
         z = struct.unpack('<H', client_pkt[4:6])[0] / 10.0
         if x > 0 and z > 0:
             OWN_POS = (x, z)
+            if PENDING_POS:
+                resolve_pending_positions()
+
+def resolve_pending_positions():
+    """Konumumuz bilinmezken tıklanan tezgahların koordinatlarını şimdi arar ve DB'yi günceller."""
+    for mid in list(PENDING_POS):
+        PENDING_POS.discard(mid)
+        _name, pos = lookup_merchant(mid)
+        if not pos:
+            print(f"{C_YELLOW}[KONUM] #{mid} için konum hâlâ bulunamadı. Satıcının yanındayken "
+                  f"tezgaha tekrar tıklayın.{C_RESET}", flush=True)
 
 def remember_merchant_pos(merchant_id: int, pos, source: str = ""):
     if not merchant_id or not pos:
@@ -644,7 +656,12 @@ def parse_merchant(data: bytes, direction: str, now_str: str, server_channel: st
                           f"tekrar tıklayın veya Menissiah listesini açın.{C_RESET}", flush=True)
                 if not seller_pos:
                     seller_pos = MERCHANT_POS.get(seller_id)
-                if not seller_pos and OWN_POS:
+                if not seller_pos and OWN_POS is None:
+                    # Henüz hiç hareket paketi görmedik: ilk adımda konum çözülüp DB güncellenecek
+                    PENDING_POS.add(seller_id)
+                    print(f"{C_YELLOW}[KONUM] Kendi konumunuz henüz bilinmiyor. Bir adım atın; "
+                          f"#{seller_id} satıcısının konumu otomatik eklenecek.{C_RESET}", flush=True)
+                elif not seller_pos and OWN_POS:
                     # Kesin konum bulunamadı: tezgaha tıklayabildiğimize göre satıcı yakınımızda
                     seller_pos = OWN_POS
                     print(f"{C_YELLOW}[KONUM] #{seller_id} için kesin konum bulunamadı, kendi konumunuz "
