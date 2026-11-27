@@ -154,7 +154,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 <img src="${it.merchant_class_icon || '/static/assets/classes/Human_Warrior.png'}" class="merchant-class-avatar" alt="" onerror="this.style.display='none'">
                 <span class="merchant-name">${it.merchant_name}</span>
               </div>
-              <span class="merchant-pos">${it.pos_x && it.pos_z ? `X: ${Math.round(it.pos_x)}, Z: ${Math.round(it.pos_z)}` : 'Moradon'}</span>
+              <span class="merchant-pos"><i class="fa-solid fa-location-dot"></i> ${formatPos(it.merchant_x, it.merchant_z, it.location_name || 'Moradon')}</span>
             </div>
           </td>
           <td>
@@ -316,7 +316,10 @@ document.addEventListener("DOMContentLoaded", () => {
                 ${badge}
               </div>
               <div style="font-size: 11px; color: var(--text-dim); margin-top: 2px;">
-                ${s.server_channel || 'Moradon 1'} • ${s.items_count} Eşya
+                ${s.server_channel || 'Moradon 1'} • ${s.item_count ?? (s.items || []).length} Eşya
+              </div>
+              <div class="merchant-pos" style="margin-top: 2px;">
+                <i class="fa-solid fa-location-dot"></i> ${formatPos(s.merchant_x, s.merchant_z)}
               </div>
             </div>
             <div style="text-align: right;">
@@ -354,13 +357,14 @@ document.addEventListener("DOMContentLoaded", () => {
       modalSellerCount.textContent = data.total_sellers || 0;
 
       if (!data.listings || data.listings.length === 0) {
-        modalListingsTbody.innerHTML = `<tr><td colspan="4" style="text-align: center; color: var(--text-muted); padding: 16px;">İlan bulunamadı.</td></tr>`;
+        modalListingsTbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--text-muted); padding: 16px;">İlan bulunamadı.</td></tr>`;
       } else {
         modalListingsTbody.innerHTML = data.listings.map(l => `
           <tr>
             <td><span class="type-badge ${l.market_type}">${l.market_type}</span></td>
             <td><span style="font-family: var(--font-mono); font-weight: 700; color: #fff;">${l.formatted_coin}</span> (${l.price_tag})</td>
             <td><strong>${l.merchant_name}</strong></td>
+            <td><span class="merchant-pos">${formatPos(l.merchant_x, l.merchant_z, '-')}</span></td>
             <td><span class="channel-tag">${l.server_channel}</span></td>
           </tr>
         `).join("");
@@ -458,6 +462,14 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // Yardımcı Fonksiyonlar
+  // Satıcı koordinatı (oyundaki gibi tam sayı). Bilinmiyorsa bölge adını gösterir.
+  function formatPos(x, z, fallback = "Moradon") {
+    const px = Number(x) || 0;
+    const pz = Number(z) || 0;
+    if (px <= 0 || pz <= 0) return fallback;
+    return `X: ${Math.floor(px)}, Z: ${Math.floor(pz)}`;
+  }
+
   function escapeQuotes(str) {
     if (!str) return "";
     return str.replace(/'/g, "\\'").replace(/"/g, '&quot;');
