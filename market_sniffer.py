@@ -470,7 +470,7 @@ def parse_menissiah_supermarket(data: bytes, direction: str, now_str: str, serve
                 print(f"║  Tezgah Sayısı: {C_BOLD}{merchant_count}{C_RESET} | Ayrıştırılan Eşya: {C_BOLD}{len(parsed_items)}{C_RESET} (Sunucu Toplamı: {total_items})")
                 print(f"{C_BOLD}{C_GOLD}╚══════════════════════════════════════════════════════════════════════════════════════════════╝{C_RESET}\n", flush=True)
 
-                market_db.replace_market_catalog(server_channel, parsed_items)
+                market_db.merge_market_catalog(server_channel, parsed_items)
                 print(f"║  ✅ {C_GREEN}{C_BOLD}[{server_channel}] Pazar Kataloğu Veritabanına Yazıldı ({len(parsed_items)} Eşya){C_RESET}\n", flush=True)
                 return True
         except Exception as e:

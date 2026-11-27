@@ -125,10 +125,20 @@ def _db_worker():
                 for task in batch:
                     if isinstance(task, tuple) and len(task) == 2:
                         op, args = task
-                        if op == "REPLACE_CATALOG":
+                        if op == "MERGE_CATALOG":
                             channel_name, items = args
                             now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            c.execute("DELETE FROM market_items WHERE server_channel = ?", (channel_name,))
+                            # Yalnızca katalogda yer alan satıcıların eski satırlarını yenile;
+                            # katalogda olmayan tezgahlar (ör. tıklanarak kaydedilenler) korunur.
+                            merchants = {
+                                (int(_it.get("merchant_id") or 0), str(_it.get("market_type") or "SELL"))
+                                for _it in items
+                            }
+                            for mid, mtype in merchants:
+                                c.execute(
+                                    "DELETE FROM market_items WHERE merchant_id = ? AND market_type = ? AND server_channel = ?",
+                                    (mid, mtype, channel_name),
+                                )
                             for _it in items:
                                 c.execute("""
                                 INSERT INTO market_items (
@@ -176,10 +186,11 @@ def queue_execute(sql, params=()):
     start_db_worker()
     _write_queue.put((sql, params))
 
-def replace_market_catalog(channel_name: str, items: list):
-    """O kanaldaki eski Menissiah pazar verilerini temizleyip taze kataloğu yazar."""
+def merge_market_catalog(channel_name: str, items: list):
+    """Menissiah kataloğunu mevcut verilerle birleştirir: katalogdaki satıcıların
+    satırları yenilenir, diğer tezgahlar silinmez."""
     start_db_worker()
-    _write_queue.put(("REPLACE_CATALOG", (channel_name, items)))
+    _write_queue.put(("MERGE_CATALOG", (channel_name, items)))
 
 def insert_market_item(it: dict):
     """Tekil bir pazar eşyasını sıraya ekler."""
