@@ -21,7 +21,7 @@ import json
 import struct
 import subprocess
 import threading
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import datetime
 
 if sys.platform == "win32":
@@ -50,6 +50,14 @@ dynamic_cipher = None
 CLIENT_KEYS = {}
 CLIENT_SESSIONS = {}
 PENDING_KEY_CANDIDATES = defaultdict(list)
+
+# Satıcı İsim Çözümleme
+# Tezgah paketi (0x68 0x05/0x06) satıcı adını içermez, yalnızca ID içerir.
+# İsmi Menissiah kataloğundan ve sunucunun gönderdiği son paketlerden (etraftaki
+# karakter bilgileri) ID eşleştirerek buluruz.
+MERCHANT_NAMES = {}                      # merchant_id -> isim
+RECENT_SERVER_PACKETS = deque(maxlen=4000)
+_NAME_RE = re.compile(r"^[0-9A-Za-zÇĞİÖŞÜçğıöşü_\-\[\]\.]{3,21}$")
 
 # Renkler
 C_RESET = "\033[0m"
@@ -160,6 +168,70 @@ def decode_text(raw_bytes: bytes) -> str:
         except Exception:
             continue
     return "".join(chr(b) for b in raw_bytes if 32 <= b <= 126).strip()
+
+def _valid_name(raw: bytes) -> str:
+    """Bayt dizisi geçerli bir karakter adıysa adı, değilse boş metin döner."""
+    try:
+        txt = raw.decode("cp1254")
+    except Exception:
+        return ""
+    return txt if _NAME_RE.match(txt) else ""
+
+def _name_at(pkt: bytes, pos: int) -> str:
+    """pos konumunda [len:1][isim] veya [len:2][isim] biçiminde bir ad arar."""
+    if pos >= len(pkt):
+        return ""
+    n = pkt[pos]
+    if 3 <= n <= 21 and pos + 1 + n <= len(pkt):
+        name = _valid_name(pkt[pos + 1:pos + 1 + n])
+        if name:
+            return name
+    if pos + 2 <= len(pkt):
+        n = pkt[pos] | (pkt[pos + 1] << 8)
+        if 3 <= n <= 21 and pos + 2 + n <= len(pkt):
+            return _valid_name(pkt[pos + 2:pos + 2 + n])
+    return ""
+
+def remember_merchant_name(merchant_id: int, name: str, source: str = ""):
+    """ID -> isim eşleşmesini kaydeder ve DB'deki yer tutucu isimleri günceller."""
+    if not merchant_id or not name or name.startswith("Merchant_"):
+        return
+    if MERCHANT_NAMES.get(merchant_id) == name:
+        return
+    MERCHANT_NAMES[merchant_id] = name
+    market_db.update_merchant_name(merchant_id, name)
+    if source:
+        print(f"{C_GRAY}[İSİM] #{merchant_id} -> {name} ({source}){C_RESET}", flush=True)
+
+def find_merchant_name(merchant_id: int) -> str:
+    """Satıcı adını önbellekten, yoksa son sunucu paketlerinde ID'yi arayarak bulur."""
+    if merchant_id in MERCHANT_NAMES:
+        return MERCHANT_NAMES[merchant_id]
+    if merchant_id <= 0:
+        return ""
+
+    needles = [struct.pack('<I', merchant_id)]
+    if merchant_id <= 0xFFFF:
+        needles.append(struct.pack('<H', merchant_id))
+
+    for pkt in reversed(RECENT_SERVER_PACKETS):
+        if len(pkt) >= 2 and pkt[0] == 0x68 and pkt[1] in (0x05, 0x06):
+            continue  # tezgah paketinin kendisi isim içermez
+        for needle in needles:
+            start = 0
+            while True:
+                idx = pkt.find(needle, start)
+                if idx == -1:
+                    break
+                after = idx + len(needle)
+                # ID'den hemen sonra veya 1-2 baytlık bir bayraktan sonra isim
+                for gap in (0, 1, 2):
+                    name = _name_at(pkt, after + gap)
+                    if name:
+                        remember_merchant_name(merchant_id, name, f"opcode 0x{pkt[0]:02X}")
+                        return name
+                start = idx + 1
+    return ""
 
 def lzf_decompress(data: bytes, expected_len: int) -> bytes:
     """Knight Online LibLZF Açıcı (sub_87D510)."""
@@ -359,8 +431,12 @@ def parse_menissiah_supermarket(data: bytes, direction: str, now_str: str, serve
                 seller_id = struct.unpack('<I', data[offset:offset + 4])[0]; offset += 4
                 n_len = data[offset]; offset += 1
                 if offset + n_len + 1 > len(data): break
-                seller_name = decode_text(data[offset:offset + n_len]) if n_len else f"Merchant_{seller_id}"
+                seller_name = decode_text(data[offset:offset + n_len]) if n_len else ""
                 offset += n_len
+                if seller_name:
+                    remember_merchant_name(seller_id, seller_name)
+                else:
+                    seller_name = MERCHANT_NAMES.get(seller_id) or f"Merchant_{seller_id}"
                 market_type_byte = data[offset]; offset += 1
                 mtype = "BUY" if market_type_byte == 1 else "SELL"
 
@@ -422,8 +498,15 @@ def parse_merchant(data: bytes, direction: str, now_str: str, server_channel: st
                 res = struct.unpack('<H', data[offset:offset + 2])[0]; offset += 2
                 if res != 1: return True
                 seller_id = struct.unpack('<I', data[offset:offset + 4])[0]; offset += 4
-                seller_name = f"Merchant_{seller_id}"
+                seller_name = find_merchant_name(seller_id)
+                if not seller_name:
+                    seller_name = f"Merchant_{seller_id}"
+                    print(f"{C_YELLOW}[İSİM] #{seller_id} için isim bulunamadı. Satıcıya yaklaşıp "
+                          f"tekrar tıklayın veya Menissiah listesini açın.{C_RESET}", flush=True)
                 mtype = "SELL" if sub_type == 5 else "BUY"
+
+                # Aynı tezgaha tekrar tıklanınca satırlar çoğalmasın
+                market_db.clear_merchant_stall(seller_id, mtype)
 
                 stall_items = []
                 for s_idx in range(12):
@@ -528,6 +611,10 @@ def process_single_packet(packet: bytes, direction: str, now_str: str, server_ch
         except Exception:
             pass
 
+    # Satıcı isim çözümlemesi için son sunucu paketlerini sakla
+    if "SERVER" in direction:
+        RECENT_SERVER_PACKETS.append(bytes(decrypted))
+
     # 3. Pazar Paketleri (Opcode 0x68)
     if decrypted[0] == 0x68:
         parse_merchant(decrypted, direction, now_str, server_channel)
@@ -583,6 +670,7 @@ def start_sniffer(interface=None):
 
     load_session_keys()
     market_db.init_db()
+    MERCHANT_NAMES.update(market_db.load_merchant_names())
 
     if not interface:
         interface = os.environ.get("KO_MARKET_INTERFACE", "1")

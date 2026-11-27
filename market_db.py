@@ -208,6 +208,38 @@ def insert_market_item(it: dict):
     )
     queue_execute(sql, params)
 
+def clear_merchant_stall(merchant_id: int, market_type: str):
+    """Aynı tezgaha tekrar tıklandığında eski satırların çoğalmasını önler."""
+    queue_execute(
+        "DELETE FROM market_items WHERE merchant_id = ? AND market_type = ?",
+        (int(merchant_id), str(market_type)),
+    )
+
+def update_merchant_name(merchant_id: int, name: str):
+    """Yer tutucu ('Merchant_<id>') isimle kaydedilmiş satırları gerçek isimle günceller."""
+    queue_execute(
+        "UPDATE market_items SET merchant_name = ? WHERE merchant_id = ? AND merchant_name LIKE 'Merchant\\_%' ESCAPE '\\'",
+        (str(name), int(merchant_id)),
+    )
+
+def load_merchant_names() -> dict:
+    """Veritabanında daha önce öğrenilmiş merchant_id -> isim eşleşmelerini döner."""
+    names = {}
+    try:
+        conn = get_connection()
+        rows = conn.execute(
+            "SELECT merchant_id, merchant_name FROM market_items "
+            "WHERE merchant_id > 0 AND merchant_name <> '' "
+            "AND merchant_name NOT LIKE 'Merchant\\_%' ESCAPE '\\' "
+            "GROUP BY merchant_id"
+        ).fetchall()
+        conn.close()
+        for r in rows:
+            names[int(r["merchant_id"])] = r["merchant_name"]
+    except Exception:
+        pass
+    return names
+
 # --- SORGULAR & PAZAR YAYINLAMA FONKSİYONLARI ---
 
 def get_market_items(q="", market_type="", channel="", category="", sort_by="price_asc", min_price=None, max_price=None, limit=100, offset=0):
