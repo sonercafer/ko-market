@@ -119,6 +119,15 @@ for _v in FIND_VALUES:
     else:
         FIND_NEEDLES.append((_v, "u32", struct.pack('<I', _v)))
 _FIND_SEEN = set()
+
+# NPC Modu (--npc): mob/NPC görüş alanına girince sunucunun gönderdiği boyut
+# değerini (100 = normal) yazdırır, ham paketi sniffer_debug.log'a döker.
+NPC_MODE = "--npc" in sys.argv
+NPC_OPCODES = (0x0A, 0x1D)
+NPC_ID_LEN = 4
+NPC_SIZE_OFFSET = 10         # kimlikten sonra: proto:2 flag:1 pid:2 type:1 grup:4 -> boyut:2
+NPC_DUMP_BYTES = 64
+_NPC_SEEN = set()
 _NAME_RE = re.compile(r"^[0-9A-Za-zÇĞİÖŞÜçğıöşü_\-\[\]\.]{3,21}$")
 
 # Renkler
@@ -468,6 +477,50 @@ def find_values_in_packet(pkt: bytes, direction: str):
         return
     found = ", ".join(f"{v}@{i}" for i, v, _w in hits[:FIND_MAX_HITS_PER_PACKET])
     print(f"{C_CYAN}[ARAMA] opcode 0x{op:02X} ({len(pkt)} bayt): {found}{C_RESET}", flush=True)
+
+def _npc_size_at(pkt: bytes, id_pos: int):
+    off = id_pos + NPC_ID_LEN + NPC_SIZE_OFFSET
+    if off + 2 > len(pkt):
+        return None, None, None
+    npc_id = struct.unpack_from('<I', pkt, id_pos)[0]
+    proto = struct.unpack_from('<H', pkt, id_pos + NPC_ID_LEN)[0]
+    size = struct.unpack_from('<H', pkt, off)[0]
+    return npc_id, proto, size
+
+def log_npc_packet(pkt: bytes, direction: str):
+    """--npc modunda NPC paketinden boyut alanını okur ve ham baytları loglar."""
+    op = pkt[0]
+    if op == 0x0A:
+        if len(pkt) < 2 or pkt[1] != 1:   # yalnızca görüş alanına giriş
+            return
+        id_pos = 2
+    else:
+        id_pos = 3                         # [op][adet:2][kimlik:4]...
+    npc_id, proto, size = _npc_size_at(pkt, id_pos)
+    if npc_id is None or (npc_id, size) in _NPC_SEEN:
+        return
+    if len(_NPC_SEEN) > 5000:
+        _NPC_SEEN.clear()
+    _NPC_SEEN.add((npc_id, size))
+
+    plausible = 10 <= size <= 1000
+    note = "" if plausible else "  (olağan dışı: ofset bu sürümde farklı olabilir)"
+    lines = [
+        "-" * 100,
+        f"[{datetime.now().strftime('%H:%M:%S')}] NPC | opcode 0x{op:02X} | uzunluk {len(pkt)} | {direction}",
+        f"    kimlik {npc_id} | proto {proto} | boyut {size} @ ofset {id_pos + NPC_ID_LEN + NPC_SIZE_OFFSET}{note}",
+    ]
+    end = min(len(pkt), NPC_DUMP_BYTES)
+    for row in range(0, end, 16):
+        lines.append(f"      {row:5d}: {_hex(pkt[row:min(row + 16, end)])}")
+    lines.append("")
+    try:
+        with open(DEBUG_LOG, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except Exception as e:
+        print(f"{C_RED}[NPC] Log yazılamadı: {e}{C_RESET}", flush=True)
+    color = C_GREEN if size == 100 else (C_YELLOW if plausible else C_GRAY)
+    print(f"{color}[NPC] 0x{op:02X} kimlik {npc_id} proto {proto} -> boyut {size}{note}{C_RESET}", flush=True)
 
 def find_merchant_name(merchant_id: int) -> str:
     return lookup_merchant(merchant_id)[0]
@@ -877,6 +930,8 @@ def process_single_packet(packet: bytes, direction: str, now_str: str, server_ch
     pkt_copy = bytes(decrypted)
     if FIND_NEEDLES:
         find_values_in_packet(pkt_copy, direction)
+    if NPC_MODE and decrypted[0] in NPC_OPCODES:
+        log_npc_packet(pkt_copy, direction)
     RECENT_SERVER_PACKETS.append(pkt_copy)
     if decrypted[0] in USERIN_OPCODES:
         USERIN_PACKETS.append(pkt_copy)
