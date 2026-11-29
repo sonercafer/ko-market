@@ -71,7 +71,7 @@ DEFAULT_CONFIG = {
     "burn_recheck": 2,
     # --packet ile: TShark uzerinden upgrade sonuc paketini dinleme
     "packet": {
-        "interface": "1",      # TShark ag arayuzu numarasi ("tshark -D" listesi)
+        "interface": "6",      # TShark ag arayuzu numarasi ("tshark -D" listesi)
         "tshark": None,        # tshark.exe yolu (bos = otomatik bul)
         "ports": "15001-15200",
         "opcode": "0x5B",
@@ -226,10 +226,14 @@ def make_watcher(cfg: dict, debug: bool = False):
         w.start()
     except RuntimeError as e:
         sys.exit(str(e))
-    time.sleep(1.0)
+    time.sleep(1.5)
     if not w.alive:
-        sys.exit(f"TShark baslamadi. Arayuz numarasini kontrol et (config.json > packet.interface = "
-                 f"{pc['interface']}, liste icin: tshark -D) ve yonetici olarak calistir.")
+        print("TShark baslamadi / kapandi.")
+        for line in w.stderr_tail:
+            print("  tshark: " + line)
+        print(f"Arayuz: {pc['interface']}. Liste icin:  python upgrade_macro.py interfaces")
+        print("Komut istemini yonetici olarak actigindan emin ol.")
+        sys.exit(1)
     print(f"Paket izleme acik (arayuz {pc['interface']}, opcode {pc['opcode']}/{pc['subtype']}).")
     if not w.has_key:
         print("  Kayitli oturum anahtari yok: oyunda karakter secimine cikip tekrar gir.")
@@ -547,19 +551,72 @@ def check(hover: bool) -> None:
     print("\nBos slotlar '.' cikmiyorsa config.json'daki empty_threshold'u ayarla.")
 
 
-def listen(debug: bool) -> None:
+def apply_interface(cfg: dict, interface: str | None) -> None:
+    """-i ile verilen arayuzu kullan ve config.json varsa kaydet."""
+    if not interface:
+        return
+    cfg["packet"]["interface"] = interface
+    if CONFIG_PATH.exists():
+        save_config(cfg)
+        print(f"Arayuz {interface} config.json'a kaydedildi.")
+
+
+def show_interfaces() -> None:
+    from packet_watch import list_interfaces
+
+    cfg = load_config() if CONFIG_PATH.exists() else json.loads(json.dumps(DEFAULT_CONFIG))
+    lines = list_interfaces(cfg["packet"].get("tshark"))
+    if not lines:
+        sys.exit("TShark bulunamadi veya arayuz listesi alinamadi (yonetici olarak dene).")
+    print("TShark ag arayuzleri (oyunun internete ciktigi karti sec: genelde Ethernet veya Wi-Fi):\n")
+    for ln in lines:
+        print("  " + ln)
+    print(f"\nSu an secili: {cfg['packet']['interface']}.  Degistirmek icin:  "
+          "python upgrade_macro.py listen -i <numara>")
+
+
+def diagnose(st: dict, has_key: bool) -> str:
+    if st["tcp"] == 0:
+        return ("Bu arayuzde oyun trafigi YOK -> yanlis arayuz olabilir "
+                "('python upgrade_macro.py interfaces' ile bak, -i ile degistir).")
+    if st["frames"] == 0:
+        return "TCP var ama KO paketi ayiklanamadi (port araligi/oyun surumu farkli olabilir)."
+    if st["no_key"] and not st["session"]:
+        return ("Paketler sifreli ve anahtar yok -> listen acikken oyunda karakter secimine cikip "
+                "tekrar gir (veya oyuna yeniden baglan).")
+    if st["upgrade"] == 0:
+        return "Paketler cozuluyor. Elle upgrade yap; sonuc gelmezse --debug ile opcode'a bak."
+    return "Calisiyor."
+
+
+def listen(debug: bool, interface: str | None) -> None:
     """Upgrade sonuc paketlerini ekrana basar (oyunda elle upgrade yaparak test icin)."""
     cfg = load_config() if CONFIG_PATH.exists() else json.loads(json.dumps(DEFAULT_CONFIG))
+    apply_interface(cfg, interface)
     w = make_watcher(cfg, debug)
     if debug:
-        print("Debug acik: tum cozulmus paketlerin ozeti upgrade_debug.log dosyasina yaziliyor.")
-    print("Oyunda elle bir upgrade yap. Cikis: Ctrl+C")
+        from packet_watch import DEBUG_LOG
+        print(f"Debug acik: paket ozetleri -> {DEBUG_LOG}")
+    print("Oyunda elle bir upgrade yap. Her 5 saniyede durum basilir. Cikis: Ctrl+C\n")
+    last_line = ""
     try:
         while True:
-            ev = w.wait(3600)
+            ev = w.wait(5)
             if ev:
-                print(f"{datetime.now():%H:%M:%S}  sonuc={ev['result']:<7} kod={ev['code']} "
+                print(f"{datetime.now():%H:%M:%S}  UPGRADE sonuc={ev['result']:<7} kod={ev['code']} "
                       f"item={ev['item_id']} pos={ev['pos']} {ev['error']}")
+                continue
+            if not w.alive:
+                print("TShark kapandi.")
+                for line in w.stderr_tail:
+                    print("  tshark: " + line)
+                return
+            st = w.stats
+            line = (f"[durum] tcp={st['tcp']} ko_paket={st['frames']} cozulen={st['plain'] + st['static'] + st['session']} "
+                    f"anahtarsiz={st['no_key']} anahtar={'VAR' if w.has_key else 'YOK'} upgrade={st['upgrade']}")
+            if line != last_line:
+                print(f"{datetime.now():%H:%M:%S}  {line}\n           -> {diagnose(st, w.has_key)}")
+                last_line = line
     except KeyboardInterrupt:
         pass
     finally:
@@ -580,8 +637,11 @@ def main() -> None:
     r.add_argument("--countdown", type=int, default=5, help="baslamadan once bekleme (sn)")
     r.add_argument("--packet", action="store_true",
                    help="sonucu ag paketinden dogrula (TShark gerekir)")
-    ls = sub.add_parser("listen", help="upgrade sonuc paketlerini goster")
+    r.add_argument("-i", "--interface", help="TShark ag arayuzu numarasi (config'e kaydedilir)")
+    ls = sub.add_parser("listen", help="upgrade sonuc paketlerini ve paket durumunu goster")
     ls.add_argument("--debug", action="store_true", help="tum paket ozetlerini upgrade_debug.log'a yaz")
+    ls.add_argument("-i", "--interface", help="TShark ag arayuzu numarasi (config'e kaydedilir)")
+    sub.add_parser("interfaces", help="TShark ag arayuzlerini listele")
     a = p.parse_args()
 
     if a.cmd == "calibrate":
@@ -589,9 +649,13 @@ def main() -> None:
     elif a.cmd == "check":
         check(a.hover)
     elif a.cmd == "listen":
-        listen(a.debug)
+        listen(a.debug, a.interface)
+    elif a.cmd == "interfaces":
+        show_interfaces()
     else:
-        run(load_config(), parse_slots(a.slots), a.start, a.target, a.countdown, a.packet)
+        cfg = load_config()
+        apply_interface(cfg, a.interface)
+        run(cfg, parse_slots(a.slots), a.start, a.target, a.countdown, a.packet)
 
 
 if __name__ == "__main__":

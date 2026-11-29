@@ -43,6 +43,25 @@ TSHARK_CANDIDATES = [
 ]
 
 
+def find_tshark(custom: str | None = None) -> str | None:
+    for c in ([custom] if custom else []) + TSHARK_CANDIDATES:
+        if c and (Path(c).exists() or shutil.which(c)):
+            return c
+    return None
+
+
+def list_interfaces(custom: str | None = None) -> list[str]:
+    """'tshark -D' ciktisini satir satir dondurur."""
+    exe = find_tshark(custom)
+    if not exe:
+        return []
+    try:
+        res = subprocess.run([exe, "-D"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+
+
 # --------------------------------------------------------------------------- #
 # Cozumleme yardimcilari
 # --------------------------------------------------------------------------- #
@@ -152,6 +171,10 @@ class PacketWatcher:
         self.session_key: bytes | None = None
         self.candidates: dict[int, list[bytes]] = defaultdict(list)
         self.proc: subprocess.Popen | None = None
+        self.stderr_tail: list[str] = []
+        # Teshis sayaclari
+        self.stats = {"tcp": 0, "frames": 0, "plain": 0, "static": 0, "session": 0,
+                      "no_key": 0, "upgrade": 0}
         self._load_key()
 
     # ---- oturum anahtari ------------------------------------------------- #
@@ -178,14 +201,8 @@ class PacketWatcher:
         return self.session_key is not None
 
     # ---- baslatma -------------------------------------------------------- #
-    def find_tshark(self) -> str | None:
-        for c in ([self.tshark] if self.tshark else []) + TSHARK_CANDIDATES:
-            if c and (Path(c).exists() or shutil.which(c)):
-                return c
-        return None
-
     def start(self) -> None:
-        exe = self.find_tshark()
+        exe = find_tshark(self.tshark)
         if not exe:
             raise RuntimeError("TShark bulunamadi. Wireshark'i (TShark + Npcap ile) kur.")
         cmd = [exe, "-i", self.interface, "-l", "-n",
@@ -193,9 +210,17 @@ class PacketWatcher:
                "-o", "tcp.relative_sequence_numbers:FALSE",
                "-T", "fields", "-e", "tcp.stream", "-e", "tcp.srcport", "-e", "tcp.dstport",
                "-e", "tcp.seq", "-e", "tcp.payload"]
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=True, bufsize=1)
         threading.Thread(target=self._loop, daemon=True).start()
+        threading.Thread(target=self._stderr_loop, daemon=True).start()
+
+    def _stderr_loop(self) -> None:
+        for line in self.proc.stderr:
+            line = line.strip()
+            if line:
+                self.stderr_tail.append(line)
+                del self.stderr_tail[:-10]
 
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:
@@ -235,6 +260,7 @@ class PacketWatcher:
                 chunk = bytes.fromhex(parts[4].replace(":", ""))
             except ValueError:
                 continue
+            self.stats["tcp"] += 1
             from_server = lo <= sport <= hi
             key = (stream, sport, dport)
             asm = assemblers.setdefault(key, SeqAssembler())
@@ -264,6 +290,7 @@ class PacketWatcher:
             if buf[end - 2:end] == b"\x55\xAA":
                 payload = bytes(buf[start + 4:start + 4 + ln])
                 del buf[:end]
+                self.stats["frames"] += 1
                 self._packet(payload, stream, from_server)
             else:
                 del buf[:start + 1]
@@ -282,6 +309,7 @@ class PacketWatcher:
 
         plain = self._decrypt(pkt, stream)
         if plain is None:
+            self._debug_line(from_server, f"COZULEMEDI (anahtar yok/yanlis) tip={pkt[0]:02X} len={len(pkt)}")
             return
         if plain[0] == 0x42 and len(plain) >= 9:  # LZF sikistirma
             clen, dlen = struct.unpack("<II", plain[1:9])
@@ -301,34 +329,46 @@ class PacketWatcher:
 
     def _decrypt(self, pkt: bytes, stream: int) -> bytes | None:
         if len(pkt) < 17 or (len(pkt) & 0x0F) != 1 or pkt[0] not in (1, 2):
+            self.stats["plain"] += 1
             return pkt  # sifresiz
         body = pkt[1:]
         if pkt[0] == 2:
-            return _decrypt(AES_STATIC_KEY, body)
+            plain = _decrypt(AES_STATIC_KEY, body)
+            if plain:
+                self.stats["static"] += 1
+            return plain
         if self.session_key:
             plain = _decrypt(self.session_key, body)
             if plain:
+                self.stats["session"] += 1
                 return plain
         for cand in list(self.candidates.get(stream, [])):
             plain = _decrypt(cand, body)
             if plain:
                 self._save_key(cand)
+                self.stats["session"] += 1
                 return plain
+        self.stats["no_key"] += 1
         return None
+
+    def _debug_line(self, from_server: bool, text: str) -> None:
+        if not self.debug:
+            return
+        try:
+            with DEBUG_LOG.open("a", encoding="utf-8") as f:
+                d = "SERVER->CLIENT" if from_server else "CLIENT->SERVER"
+                f.write(f"{datetime.now():%H:%M:%S.%f} {d} {text}\n")
+        except OSError:
+            pass
 
     def _dispatch(self, data: bytes, from_server: bool) -> None:
         if self.debug:
-            try:
-                with DEBUG_LOG.open("a", encoding="utf-8") as f:
-                    d = "SERVER->CLIENT" if from_server else "CLIENT->SERVER"
-                    sub = f"{data[1]:02X}" if len(data) > 1 else "--"
-                    f.write(f"{datetime.now():%H:%M:%S.%f} {d} op={data[0]:02X} sub={sub} "
-                            f"len={len(data):<5} {data[:48].hex(' ')}\n")
-            except OSError:
-                pass
+            sub = f"{data[1]:02X}" if len(data) > 1 else "--"
+            self._debug_line(from_server, f"op={data[0]:02X} sub={sub} len={len(data):<5} {data[:48].hex(' ')}")
 
         if not from_server or len(data) < 3 or data[0] != self.opcode or data[1] != self.subtype:
             return
+        self.stats["upgrade"] += 1
         code = data[2]
         item_id, pos = 0, -1
         if code in RESULTS and len(data) >= 8:

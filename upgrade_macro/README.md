@@ -53,12 +53,16 @@ Baska bir uygulamanin calismasi gerekmez; oyuna veya sunucuya hicbir paket gonde
 Gereksinim: [Wireshark](https://www.wireshark.org/download.html) (kurulumda TShark + Npcap secili).
 
 ```
-tshark -D                                          # ag arayuzu numarasini bul
-python upgrade_macro.py listen                     # test: oyunda elle bir upgrade yap
+python upgrade_macro.py interfaces                 # ag arayuzlerini listele
+python upgrade_macro.py listen -i 6                # test: oyunda elle bir upgrade yap
 python upgrade_macro.py run --slots 1-20 --target 7 --packet
 ```
 
-- Arayuz numarasini `config.json > packet.interface` alanina yaz.
+- Varsayilan arayuz `6`. `-i` ile verilen numara `config.json > packet.interface` alanina kaydedilir.
+- `listen` her 5 saniyede durum basar ve sorunun nerede oldugunu soyler:
+  - `tcp=0` -> yanlis arayuz (oyun trafigi gorulmuyor),
+  - `anahtar=YOK`, `anahtarsiz>0` -> listen acikken karakter secimine cikip tekrar gir,
+  - `cozulen>0`, `upgrade=0` -> elle upgrade yap; yine gelmezse `--debug` ile opcode'a bak.
 - Paketler oturum anahtariyla sifreli. Anahtar giriste yakalanir ve `session_key.json` dosyasina kaydedilir;
   ilk seferde makro/listen acikken karakter secimine cikip tekrar gir.
 - Paket gelince `result_wait` beklenmez; `packet.after_packet` kadar beklenip devam edilir.
