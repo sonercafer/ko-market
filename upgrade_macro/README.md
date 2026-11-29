@@ -14,8 +14,8 @@ Oyuna, bellege veya aga dokunmaz; ekran goruntusu alir ve normal fare tiklamasi 
    - slot **bossa** item yanmis, siradaki slota gecer.
 3. Item hedefe ulasinca siradaki slota gecer. Scroll bitince veya tum slotlar bitince durur.
 
-Seviye ekrandan okunmaz; `--start` ile verdigin seviyeden sayarak takip edilir.
-Bu yuzden ayni komutta basilan item'larin hepsi ayni seviyede olmali.
+Seviye ekrandan okunmaz; verdigin baslangic seviyesinden sayarak takip edilir.
+Bu yuzden ayni seferde basilan item'larin hepsi ayni seviyede olmali.
 
 ## Kurulum
 
@@ -32,13 +32,19 @@ pip install -r requirements.txt
 ```
 python upgrade_macro.py calibrate
 python upgrade_macro.py check --hover
-python upgrade_macro.py run --slots 1-20 --start 0 --target 7
+python upgrade_macro.py run
 ```
 
 - **calibrate**: Anvil penceresi acikken fareyi istenen noktaya goturup F8 ile kaydedersin
-  (envanter 1. ve 28. slot, bos nokta, Confirm, OK, bos bir slot). Sonra scroll slotunu sorar.
-- **check**: 28 slotun bos/dolu durumunu ve fark degerlerini tablo olarak basar. `--hover` fareyi tum noktalarin uzerinden gecirir.
-- **run**: `--slots` basilacak slotlar (`1-20`, `1-5,9`), `--start` mevcut seviye, `--target` hedef.
+  (envanter 1. ve 28. slotun **tam ortasi**, bos nokta, Confirm, OK, bos bir slot). Slot araligi
+  mantiksizsa uyarir; fare 1/7/22/28. slotlara gider, dogruysa F8. Sonra scroll slotunu sorar.
+- **check**: 28 slotun bos/dolu durumunu basar ve `check_grid.png` kaydeder: sari kareler slotlara
+  tam oturmali, yesil = bos, kirmizi = dolu. Oturmuyorsa calibrate'i tekrarla.
+- **run**: Kac item basilacagini, baslangic/hedef seviyeyi ve paket dogrulamasini sorar. Envanteri
+  1'den 28'e gezip scroll disindaki ilk N dolu slotu secer, fareyi bu slotlarin uzerinden gecirir;
+  dogruysa **F8**, degilse **F12**. Soru sormadan: `run --count 8 --start 0 --target 7 --packet`.
+  Slotlari elle vermek icin: `run --slots 1-5,9 --target 7`.
+- Bos/dolu esigi her calismada envantere gore otomatik belirlenir (`empty_threshold` sadece yedek).
 
 Calisirken: **F9** duraklat/devam, **F12** durdur, fareyi sol ust koseye goturmek de durdurur.
 

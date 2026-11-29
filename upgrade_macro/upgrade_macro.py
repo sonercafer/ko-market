@@ -7,9 +7,10 @@ bosalip bosalmadigina bakarak anlar (OCR gerekmez).
 
 Komutlar:
     python upgrade_macro.py calibrate                  # koordinatlari kaydet
-    python upgrade_macro.py check [--hover]            # bos/dolu slot testi
-    python upgrade_macro.py run --slots 1-20 --start 0 --target 7
-    python upgrade_macro.py run --slots 1-20 --target 7 --packet    # paketle dogrula
+    python upgrade_macro.py check [--hover]            # bos/dolu slot testi + check_grid.png
+    python upgrade_macro.py run                        # soru sorarak baslat (kac item, seviye...)
+    python upgrade_macro.py run --count 8 --start 0 --target 7 --packet
+    python upgrade_macro.py run --slots 1-5,9 --target 7            # slotlari elle ver
     python upgrade_macro.py listen [--debug]           # paket izlemeyi test et
 
 --packet: Makro kendi icinde TShark ile ag trafigini pasif dinler ve sunucunun
@@ -38,6 +39,7 @@ BASE = Path(__file__).resolve().parent
 CONFIG_PATH = BASE / "config.json"
 EMPTY_REF_PATH = BASE / "empty_slot.png"
 LOG_PATH = BASE / "upgrade_log.csv"
+GRID_PATH = BASE / "check_grid.png"
 
 INV_COLS, INV_ROWS = 7, 4
 INV_SLOTS = INV_COLS * INV_ROWS
@@ -63,7 +65,8 @@ DEFAULT_CONFIG = {
         "after_ok": 0.3,
         "result_wait": 3.0,
     },
-    # Slot ile bos-slot referansi arasindaki ortalama piksel farki bunun altindaysa "bos"
+    # Slot ile bos-slot referansi arasindaki ortalama piksel farki bunun altindaysa "bos".
+    # Her calismada envanterdeki degerlere gore otomatik hesaplanir; ayrisma yoksa bu kullanilir.
     "empty_threshold": 18.0,
     # Slotun ne kadarlik orta kismi karsilastirilsin (0-1)
     "sample_ratio": 0.6,
@@ -170,6 +173,58 @@ def sample_size(cfg: dict) -> tuple[int, int]:
     return max(4, int(abs(dx) * r)), max(4, int(abs(dy) * r))
 
 
+def auto_threshold(values: list[float], fallback: float) -> float:
+    """
+    Bos/dolu ayrimi icin esik: degerleri iki gruba ayiran (Otsu) noktanin ortasi.
+    0.0 (referansin kendisi = bos) her zaman eklenir. Gruplar belirgin ayrismiyorsa fallback.
+    """
+    vals = sorted([0.0] + list(values))
+    best, split = -1.0, None
+    for i in range(1, len(vals)):
+        lo, hi = vals[:i], vals[i:]
+        m1, m2 = sum(lo) / len(lo), sum(hi) / len(hi)
+        score = len(lo) * len(hi) * (m2 - m1) ** 2
+        if score > best:
+            best, split = score, i
+    lo, hi = vals[:split], vals[split:]
+    if not hi or (sum(hi) / len(hi) - sum(lo) / len(lo)) < 10 or hi[0] - lo[-1] < 5:
+        return fallback
+    return (lo[-1] + hi[0]) / 2
+
+
+def press(x: int, y: int, button: str = "left") -> None:
+    """Oyunlarin kacirmamasi icin: once fareyi gotur, sonra kisa basili tutarak tikla."""
+    g = gui()
+    g.moveTo(x, y, duration=0.1)
+    time.sleep(0.08)
+    g.mouseDown(button=button)
+    time.sleep(0.07)
+    g.mouseUp(button=button)
+
+
+def drag(x1: int, y1: int, x2: int, y2: int) -> None:
+    g = gui()
+    g.moveTo(x1, y1, duration=0.1)
+    time.sleep(0.08)
+    g.mouseDown()
+    time.sleep(0.1)
+    g.moveTo(x2, y2, duration=0.3)
+    time.sleep(0.1)
+    g.mouseUp()
+
+
+def grid_warnings(cfg: dict) -> list[str]:
+    dx, dy = cell_step(cfg)
+    out = []
+    if dx <= 0 or dy <= 0:
+        out.append("1. slot sol ustte, 28. slot sag altta olmali (noktalar ters/yanlis).")
+    elif not (15 <= dx <= 150 and 15 <= dy <= 150):
+        out.append(f"Slot araligi {dx:.0f}x{dy:.0f} px, normal degil (yanlis noktaya F8 basilmis olabilir).")
+    elif abs(dx - dy) / max(dx, dy) > 0.25:
+        out.append(f"Slotlar kare olmali ama aralik {dx:.0f}x{dy:.0f} px (noktalardan biri kaymis).")
+    return out
+
+
 def scroll_for_level(cfg: dict, level: int) -> int | None:
     for rule in cfg["scrolls"]:
         if rule["from"] <= level <= rule["to"]:
@@ -188,6 +243,7 @@ class Screen:
         self.np = np
         self.cfg = cfg
         self.w, self.h = sample_size(cfg)
+        self.thr = float(cfg["empty_threshold"])
         if not EMPTY_REF_PATH.exists():
             sys.exit("empty_slot.png yok. Kalibrasyonu tekrar yap.")
         ref = Image.open(EMPTY_REF_PATH).convert("RGB")
@@ -200,14 +256,67 @@ class Screen:
             gui().moveTo(*self.cfg["park"])
             time.sleep(0.15)
 
-    def diff(self, slot: int) -> float:
+    def grab(self):
+        return self.np.asarray(gui().screenshot().convert("RGB"), dtype=self.np.int16)
+
+    def sample(self, slot: int, frame=None):
+        frame = self.grab() if frame is None else frame
         x, y = slot_center(self.cfg, slot)
-        img = gui().screenshot(region=(x - self.w // 2, y - self.h // 2, self.w, self.h))
-        arr = self.np.asarray(img.convert("RGB"), dtype=self.np.int16)
-        return float(self.np.abs(arr - self.ref).mean())
+        x0, y0 = max(0, x - self.w // 2), max(0, y - self.h // 2)
+        return frame[y0:y0 + self.h, x0:x0 + self.w]
+
+    def diff(self, slot: int, frame=None) -> float:
+        a = self.sample(slot, frame)
+        r = self.ref[:a.shape[0], :a.shape[1]]
+        return float(self.np.abs(a - r).mean()) if a.size else 0.0
+
+    def diffs(self) -> dict[int, float]:
+        frame = self.grab()
+        return {s: self.diff(s, frame) for s in range(1, INV_SLOTS + 1)}
+
+    def update_threshold(self) -> dict[int, float]:
+        """Envanteri okuyup bos/dolu esigini otomatik belirler."""
+        self.park_mouse()
+        d = self.diffs()
+        self.thr = auto_threshold(list(d.values()), float(self.cfg["empty_threshold"]))
+        return d
 
     def is_empty(self, slot: int) -> bool:
-        return self.diff(slot) < self.cfg["empty_threshold"]
+        return self.diff(slot) < self.thr
+
+    def save_grid(self, diffs: dict[int, float] | None = None, path: Path = GRID_PATH) -> Path:
+        """Slot orneklerini, butonlari ve bos/dolu sonucunu ekran goruntusu uzerine cizer."""
+        from PIL import ImageDraw
+
+        img = gui().screenshot().convert("RGB")
+        dr = ImageDraw.Draw(img)
+        dx, dy = cell_step(self.cfg)
+        for s in range(1, INV_SLOTS + 1):
+            x, y = slot_center(self.cfg, s)
+            empty = diffs is not None and diffs[s] < self.thr
+            color = (0, 255, 0) if empty else (255, 40, 40)
+            dr.rectangle([x - dx / 2, y - dy / 2, x + dx / 2, y + dy / 2], outline=(255, 255, 0))
+            dr.rectangle([x - self.w // 2, y - self.h // 2, x + self.w // 2, y + self.h // 2], outline=color, width=2)
+            label = f"{s}" + (f":{diffs[s]:.0f}" if diffs else "")
+            dr.text((x - dx / 2 + 2, y - dy / 2 + 1), label, fill=(255, 255, 0))
+        points = {"park": self.cfg.get("park"), "confirm": self.cfg["buttons"].get("confirm"),
+                  "ok": self.cfg["buttons"].get("ok"), "anvil_item": self.cfg.get("anvil_item"),
+                  "anvil_scroll": self.cfg.get("anvil_scroll")}
+        for name, pt in points.items():
+            if pt:
+                x, y = pt
+                dr.line([x - 8, y, x + 8, y], fill=(0, 200, 255), width=2)
+                dr.line([x, y - 8, x, y + 8], fill=(0, 200, 255), width=2)
+                dr.text((x + 6, y + 4), name, fill=(0, 200, 255))
+        # Envanter + butonlar etrafini kirp
+        xs = [slot_center(self.cfg, s)[0] for s in (1, INV_SLOTS)] + [p[0] for p in points.values() if p]
+        ys = [slot_center(self.cfg, s)[1] for s in (1, INV_SLOTS)] + [p[1] for p in points.values() if p]
+        m = int(max(dx, dy)) + 20
+        box = (max(0, min(xs) - m), max(0, min(ys) - m), min(img.width, max(xs) + m), min(img.height, max(ys) + m))
+        img = img.crop(box)
+        img = img.resize((img.width * 2, img.height * 2))
+        img.save(path)
+        return path
 
 
 # --------------------------------------------------------------------------- #
@@ -287,27 +396,23 @@ class Control:
 # Upgrade islemi
 # --------------------------------------------------------------------------- #
 def place(cfg: dict, slot: int, anvil_key: str) -> None:
-    g = gui()
     x, y = slot_center(cfg, slot)
     if cfg["place_method"] == "drag":
-        tx, ty = cfg[anvil_key]
-        g.moveTo(x, y)
-        g.dragTo(tx, ty, duration=0.25, button="left")
+        drag(x, y, *cfg[anvil_key])
     else:
-        g.rightClick(x, y)
+        press(x, y, "right")
 
 
 def do_upgrade(cfg: dict, ctl: Control, item_slot: int, scroll_slot: int) -> None:
-    g = gui()
     d = cfg["delays"]
     place(cfg, item_slot, "anvil_item")
     ctl.sleep(d["after_item"])
     place(cfg, scroll_slot, "anvil_scroll")
     ctl.sleep(d["after_scroll"])
-    g.click(*cfg["buttons"]["confirm"])
+    press(*cfg["buttons"]["confirm"])
     ctl.sleep(d["after_confirm"])
     if cfg["buttons"].get("ok"):
-        g.click(*cfg["buttons"]["ok"])
+        press(*cfg["buttons"]["ok"])
         ctl.sleep(d["after_ok"])
 
 
@@ -361,28 +466,84 @@ def resolve_result(cfg: dict, ctl: Control, screen: Screen, slot: int,
     screen.park_mouse()
     if screen.is_empty(slot) != (result == "burn"):
         print(f"   ! Paket '{result}' diyor ama ekran farkli gosteriyor; paket esas alindi. "
-              "Beklemeleri veya empty_threshold'u kontrol et.")
+              "Beklemeleri ve 'check' ciktisini kontrol et.")
     return result, "paket", item
 
 
-def run(cfg: dict, slots: list[int], start: int, target: int, countdown: int,
-        use_packet: bool = False) -> None:
+def wait_confirm() -> bool:
+    """Oyundayken F8 = onay, F12 = iptal."""
+    from pynput import keyboard
+
+    res = {}
+
+    def on_press(key):
+        if key in (keyboard.Key.f8, keyboard.Key.f12):
+            res["ok"] = key == keyboard.Key.f8
+            return False
+
+    with keyboard.Listener(on_press=on_press) as listener:
+        listener.join()
+    return res.get("ok", False)
+
+
+def select_slots(cfg: dict, screen: Screen, count: int) -> list[int]:
+    """Envanteri 1'den 28'e gezip scroll olmayan ilk `count` dolu slotu secer."""
     scroll_slots = {int(r["slot"]) for r in cfg["scrolls"]}
-    bad = scroll_slots & set(slots)
-    if bad:
-        sys.exit(f"Scroll slotlari ({sorted(bad)}) basilacak slot listesinde olamaz.")
+    diffs = screen.update_threshold()
+    filled = [s for s in range(1, INV_SLOTS + 1) if s not in scroll_slots and diffs[s] >= screen.thr]
+    return filled[:count]
+
+
+def run(cfg: dict, slots: list[int] | None, start: int, target: int, countdown: int,
+        use_packet: bool = False, count: int | None = None) -> None:
+    scroll_slots = {int(r["slot"]) for r in cfg["scrolls"]}
+    if slots:
+        bad = scroll_slots & set(slots)
+        if bad:
+            sys.exit(f"Scroll slotlari ({sorted(bad)}) basilacak slot listesinde olamaz.")
     if start >= target:
-        sys.exit("--start, --target'tan kucuk olmali.")
+        sys.exit("Baslangic seviyesi hedeften kucuk olmali.")
+    warn = grid_warnings(cfg)
+    if warn:
+        sys.exit("Kalibrasyon hatali: " + " ".join(warn) + "  -> python upgrade_macro.py calibrate")
 
     screen = Screen(cfg)
     ctl = Control()
-    ctl.start()
     listener = make_watcher(cfg) if use_packet else None
 
-    print(f"{len(slots)} slot, +{start} -> +{target}. Anvil penceresini ac ve oyuna gec.")
+    print("Anvil penceresini ac ve oyuna gec.")
     for i in range(countdown, 0, -1):
         print(f"  {i}...", end="\r")
         time.sleep(1)
+    # Ilk tik oyun penceresini one getirsin diye bos noktaya bir kez tikla
+    if cfg.get("park"):
+        press(*cfg["park"])
+        time.sleep(0.3)
+
+    if not slots:
+        slots = select_slots(cfg, screen, count or INV_SLOTS)
+        screen.save_grid(screen.diffs())
+        if not slots:
+            print(f"Envanterde dolu slot bulunamadi (esik {screen.thr:.1f}). "
+                  f"'python upgrade_macro.py check' ile kontrol et.")
+            return
+        if count and len(slots) < count:
+            print(f"Dikkat: {count} item istendi ama {len(slots)} dolu slot bulundu.")
+        print(f"Secilen slotlar ({len(slots)}): {', '.join(map(str, slots))}   (esik {screen.thr:.1f})")
+        print("Fare secilen slotlarin uzerinden gececek. Dogruysa F8, degilse F12 bas.")
+        for s_ in slots:
+            gui().moveTo(*slot_center(cfg, s_), duration=0.15)
+            time.sleep(0.15)
+        screen.park_mouse()
+        if not wait_confirm():
+            print(f"Iptal edildi. Secimi gormek icin {GRID_PATH.name} dosyasina bak, "
+                  "gerekirse --slots ile elle ver.")
+            return
+    else:
+        screen.update_threshold()
+
+    ctl.start()
+    print(f"{len(slots)} slot, +{start} -> +{target} basliyor. F9 duraklat, F12 durdur.")
 
     stats = {"try": 0, "ok": 0, "burn": 0, "done": 0, "paket": 0, "ekran": 0}
     tries_by_level: dict[int, list[int]] = {}
@@ -496,8 +657,25 @@ def calibrate() -> None:
     method = ask("Yerlestirme yontemi: 1 = sag tik, 2 = surukle", 1)
     cfg["place_method"] = "drag" if method == 2 else "right_click"
 
-    cfg["inventory"]["first"] = wait_key("1) Envanterin SOL UST slotunun (1. slot) ortasi")
-    cfg["inventory"]["last"] = wait_key("2) Envanterin SAG ALT slotunun (28. slot) ortasi")
+    while True:
+        cfg["inventory"]["first"] = wait_key("1) Envanterin SOL UST slotunun (1. slot) TAM ORTASI")
+        cfg["inventory"]["last"] = wait_key("2) Envanterin SAG ALT slotunun (28. slot) TAM ORTASI")
+        dx, dy = cell_step(cfg)
+        print(f"   slot araligi: {dx:.1f} x {dy:.1f} px")
+        warn = grid_warnings(cfg)
+        for w_ in warn:
+            print("   ! " + w_)
+        print("   Fare 1, 7, 22, 28. slotlarin ortasina gidecek; kontrol et.")
+        for s_ in (1, 7, 22, 28):
+            gui().moveTo(*slot_center(cfg, s_), duration=0.3)
+            time.sleep(0.5)
+        if warn:
+            print("   Tekrar kaydediliyor...\n")
+            continue
+        print("   Dogru mu? F8 = evet, F12 = tekrar kaydet")
+        if wait_confirm():
+            break
+        print()
     cfg["park"] = wait_key("3) Farenin bekleyecegi bos bir nokta (pencerede item/buton olmayan yer)")
     cfg["buttons"]["confirm"] = wait_key("4) Upgrade / Confirm butonu")
     cfg["buttons"]["ok"] = wait_key("5) Onay penceresindeki OK butonu (yoksa atla)", allow_skip=True)
@@ -522,7 +700,10 @@ def calibrate() -> None:
     print("Farkli seviyeler icin farkli scroll kullanacaksan config.json > scrolls listesine ekle.")
 
     save_config(cfg)
-    print(f"\nKaydedildi: {CONFIG_PATH}\nSimdi test et:  python upgrade_macro.py check --hover")
+    Screen(cfg).save_grid()
+    print(f"\nKaydedildi: {CONFIG_PATH}")
+    print(f"Izgara onizlemesi: {GRID_PATH}  (sari kareler slotlara tam oturmali)")
+    print("Simdi test et:  python upgrade_macro.py check --hover")
 
 
 def check(hover: bool) -> None:
@@ -538,17 +719,21 @@ def check(hover: bool) -> None:
             if cfg["buttons"].get(name):
                 g.moveTo(*cfg["buttons"][name], duration=0.3)
                 time.sleep(0.4)
-    screen.park_mouse()
-    thr = cfg["empty_threshold"]
-    print(f"\nSlot farklari (esik {thr}; '.' = bos, '#' = dolu):\n")
+    for w_ in grid_warnings(cfg):
+        print("! " + w_)
+    diffs = screen.update_threshold()
+    thr = screen.thr
+    print(f"\nSlot farklari (otomatik esik {thr:.1f}; '.' = bos, '#' = dolu):\n")
     for r in range(INV_ROWS):
         row = []
         for c in range(INV_COLS):
             s = r * INV_COLS + c + 1
-            d = screen.diff(s)
+            d = diffs[s]
             row.append(f"{s:2d}:{d:5.1f}{'.' if d < thr else '#'}")
         print("  ".join(row))
-    print("\nBos slotlar '.' cikmiyorsa config.json'daki empty_threshold'u ayarla.")
+    path = screen.save_grid(diffs)
+    print(f"\nGorsel kontrol: {path}")
+    print("  Sari kare = slot, yesil = bos, kirmizi = dolu. Sari kareler slotlara oturmuyorsa calibrate'i tekrarla.")
 
 
 def apply_interface(cfg: dict, interface: str | None) -> None:
@@ -631,9 +816,10 @@ def main() -> None:
     c = sub.add_parser("check", help="bos/dolu slot testi")
     c.add_argument("--hover", action="store_true", help="fareyi kalibre noktalarin uzerinden gecir")
     r = sub.add_parser("run", help="upgrade baslat")
-    r.add_argument("--slots", required=True, help="basilacak slotlar, ornek: 1-20 veya 1-5,8")
-    r.add_argument("--start", type=int, default=0, help="item'larin su anki seviyesi (varsayilan 0)")
-    r.add_argument("--target", type=int, required=True, help="hedef seviye, ornek 7")
+    r.add_argument("--count", type=int, help="kac item basilacak (envanter sirayla gezilir)")
+    r.add_argument("--slots", help="slotlari elle ver, ornek: 1-20 veya 1-5,8 (--count yerine)")
+    r.add_argument("--start", type=int, help="item'larin su anki seviyesi")
+    r.add_argument("--target", type=int, help="hedef seviye, ornek 7")
     r.add_argument("--countdown", type=int, default=5, help="baslamadan once bekleme (sn)")
     r.add_argument("--packet", action="store_true",
                    help="sonucu ag paketinden dogrula (TShark gerekir)")
@@ -655,7 +841,18 @@ def main() -> None:
     else:
         cfg = load_config()
         apply_interface(cfg, a.interface)
-        run(cfg, parse_slots(a.slots), a.start, a.target, a.countdown, a.packet)
+        slots = parse_slots(a.slots) if a.slots else None
+        count, start, target, packet = a.count, a.start, a.target, a.packet
+        interactive = not slots and count is None
+        if interactive:
+            count = ask("Kac item basilacak?", 8)
+        if start is None:
+            start = ask("Item'larin su anki seviyesi (+)?", 0) if interactive or target is None else 0
+        if target is None:
+            target = ask("Hedef seviye (+)?", 7)
+        if interactive and not packet:
+            packet = ask("Sonuc paketle dogrulansin mi? (e/h)", "e").lower().startswith("e")
+        run(cfg, slots, start, target, a.countdown, packet, count)
 
 
 if __name__ == "__main__":
