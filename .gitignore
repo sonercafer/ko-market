@@ -48,3 +48,9 @@ upgrade_macro/upgrade_log.csv
 upgrade_macro/session_key.json
 upgrade_macro/check_grid.png
 upgrade_macro/anvil_open.png
+
+# KO Upgrade uygulamasi
+ko_upgrade_app/ko_upgrade_config.json
+ko_upgrade_app/build/
+ko_upgrade_app/dist/
+ko_upgrade_app/*.spec
