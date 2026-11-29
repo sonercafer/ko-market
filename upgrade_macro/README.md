@@ -44,6 +44,35 @@ Calisirken: **F9** duraklat/devam, **F12** durdur, fareyi sol ust koseye goturme
 
 Her deneme `upgrade_log.csv` dosyasina yazilir; bitince seviye bazinda basari orani ozetlenir.
 
+## Sniffer ile dogrulama (`--sniffer`)
+
+Ekran kontrolu zamanlamaya ve esige baglidir. `market_sniffer.py` ayni anda calisiyorsa sunucunun
+gonderdigi upgrade sonuc paketini (opcode `0x5B` / `0x02`) okuyup makroya bildirir; makro sonucu kesin olarak bilir.
+
+```
+start_sniffer.bat                                   # ayri pencerede
+python upgrade_macro.py listen                      # once test: oyunda elle bir upgrade yap
+python upgrade_macro.py run --slots 1-20 --target 7 --sniffer
+```
+
+- Sniffer sadece dinler, sonucu `127.0.0.1:47777` adresine UDP ile yollar. Oyuna paket gonderilmez.
+- Paket gelince `result_wait` beklenmez; `sniffer.after_packet` kadar beklenip devam edilir.
+- Paket `sniffer.timeout` icinde gelmezse o deneme ekrandan kontrol edilir (logda `kaynak=ekran`).
+- Paket ile ekran uyusmazsa paket esas alinir ve uyari basilir.
+- Sunucu upgrade'i reddederse (yetersiz coin, uyumsuz item/scroll, ticaret acik) makro durur.
+- Oturum anahtari yakalanmamissa paketler cozulmez: karakter secimine cikip tekrar gir.
+
+**`listen` hicbir sey gostermiyorsa** sunucu surumunde opcode farkli olabilir. Sniffer'i debug modunda calistir:
+
+```
+set KO_UPGRADE_DEBUG=1
+python market_sniffer.py 6
+```
+
+Elle bir upgrade yap; `upgrade_debug.log` dosyasinda o anda gelen `SERVER -> CLIENT` paketlerine bak.
+Dogru opcode/alt tipi bulunca `KO_UPGRADE_OPCODE` ve `KO_UPGRADE_SUBTYPE` ortam degiskenleriyle ver
+(ornek `set KO_UPGRADE_OPCODE=0x5B`). Port: `KO_UPGRADE_PORT` (makroda `config.json > sniffer.port`).
+
 ## Ayarlar (`config.json`)
 
 | Anahtar | Aciklama |
@@ -54,6 +83,8 @@ Her deneme `upgrade_log.csv` dosyasina yazilir; bitince seviye bazinda basari or
 | `empty_threshold` | Bos slot esigi. `check` ciktisina gore ayarla: bos slotlar bunun altinda, dolular ustunde olmali. |
 | `place_method` | `right_click` veya `drag` (drag icin `anvil_item`/`anvil_scroll` kalibre edilir). |
 | `buttons.ok` | Onay penceresi yoksa `null`. |
+| `sniffer.timeout` | Confirm sonrasi paket icin en fazla bekleme (sn). |
+| `sniffer.after_packet` | Paket geldikten sonra sonraki tiklamaya kadar bekleme (sn). |
 | `burn_recheck` | Slot bos cikinca yanmis demeden once kac kez daha (1 sn arayla) bakilsin. |
 
 Ilk kullanimda ucuz item'larla `--target 1` deneyip akisi izle, sonra beklemeleri ihtiyacina gore kis.
