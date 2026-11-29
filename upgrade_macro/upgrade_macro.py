@@ -9,12 +9,13 @@ Komutlar:
     python upgrade_macro.py calibrate                  # koordinatlari kaydet
     python upgrade_macro.py check [--hover]            # bos/dolu slot testi
     python upgrade_macro.py run --slots 1-20 --start 0 --target 7
-    python upgrade_macro.py run --slots 1-20 --target 7 --sniffer   # paketle dogrula
-    python upgrade_macro.py listen                     # sniffer baglantisini test et
+    python upgrade_macro.py run --slots 1-20 --target 7 --packet    # paketle dogrula
+    python upgrade_macro.py listen [--debug]           # paket izlemeyi test et
 
---sniffer: market_sniffer.py ayni anda calisirken upgrade sonucunu (0x5B paketi)
-yerel UDP ile alir. Paket gelirse kesin sonuc paketten alinir, gelmezse ekran
-kontrolune donulur. Sniffer sadece dinler; oyuna paket gonderilmez.
+--packet: Makro kendi icinde TShark ile ag trafigini pasif dinler ve sunucunun
+upgrade sonuc paketini (0x5B) okur. Paket gelirse kesin sonuc paketten alinir,
+gelmezse ekran kontrolune donulur. Oyuna hicbir paket gonderilmez; baska bir
+uygulamanin calismasi gerekmez.
 
 Kisayollar (calisirken):
     F9  : duraklat / devam
@@ -27,8 +28,6 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import queue
-import socket
 import sys
 import threading
 import time
@@ -70,11 +69,15 @@ DEFAULT_CONFIG = {
     "sample_ratio": 0.6,
     # Sonuc bos cikarsa yanmis demeden once kac kez daha bakilsin (gecikmeli donus icin)
     "burn_recheck": 2,
-    # --sniffer ile: market_sniffer.py'nin upgrade sonucunu bildirdigi yerel UDP portu
-    "sniffer": {
-        "port": 47777,
-        "timeout": 6.0,       # Confirm'den sonra paket icin en fazla bekleme (sn)
-        "after_packet": 1.5,  # paket geldikten sonra animasyon/item donusu icin bekleme (sn)
+    # --packet ile: TShark uzerinden upgrade sonuc paketini dinleme
+    "packet": {
+        "interface": "1",      # TShark ag arayuzu numarasi ("tshark -D" listesi)
+        "tshark": None,        # tshark.exe yolu (bos = otomatik bul)
+        "ports": "15001-15200",
+        "opcode": "0x5B",
+        "subtype": "0x02",
+        "timeout": 6.0,        # Confirm'den sonra paket icin en fazla bekleme (sn)
+        "after_packet": 1.5,   # paket geldikten sonra animasyon/item donusu icin bekleme (sn)
     },
 }
 
@@ -208,47 +211,29 @@ class Screen:
 
 
 # --------------------------------------------------------------------------- #
-# Sniffer baglantisi (market_sniffer.py -> UDP 127.0.0.1)
+# Paket izleme
 # --------------------------------------------------------------------------- #
-class PacketListener:
-    """market_sniffer.py'nin gonderdigi upgrade sonuc olaylarini dinler."""
-
-    def __init__(self, port: int):
-        self.q: queue.Queue = queue.Queue()
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            self.sock.bind(("127.0.0.1", port))
-        except OSError as e:
-            sys.exit(f"UDP {port} portu acilamadi ({e}). Baska bir makro acik olabilir.")
-        self.sock.settimeout(0.5)
-        threading.Thread(target=self._loop, daemon=True).start()
-
-    def _loop(self) -> None:
-        while True:
-            try:
-                data, _ = self.sock.recvfrom(65535)
-            except socket.timeout:
-                continue
-            except OSError:
-                return
-            try:
-                self.q.put(json.loads(data.decode("utf-8")))
-            except ValueError:
-                pass
-
-    def drain(self) -> None:
-        while not self.q.empty():
-            self.q.get_nowait()
-
-    def wait(self, ctl: "Control", timeout: float) -> dict | None:
-        end = time.time() + timeout
-        while time.time() < end:
-            ctl.check()
-            try:
-                return self.q.get(timeout=0.1)
-            except queue.Empty:
-                continue
-        return None
+def make_watcher(cfg: dict, debug: bool = False):
+    try:
+        from packet_watch import PacketWatcher
+    except ImportError as e:
+        sys.exit(f"Paket izleme icin eksik kutuphane: {e}. 'pip install -r requirements.txt' calistir.")
+    pc = cfg["packet"]
+    w = PacketWatcher(interface=pc["interface"], opcode=int(str(pc["opcode"]), 0),
+                      subtype=int(str(pc["subtype"]), 0), ports=pc["ports"],
+                      tshark=pc.get("tshark"), debug=debug)
+    try:
+        w.start()
+    except RuntimeError as e:
+        sys.exit(str(e))
+    time.sleep(1.0)
+    if not w.alive:
+        sys.exit(f"TShark baslamadi. Arayuz numarasini kontrol et (config.json > packet.interface = "
+                 f"{pc['interface']}, liste icin: tshark -D) ve yonetici olarak calistir.")
+    print(f"Paket izleme acik (arayuz {pc['interface']}, opcode {pc['opcode']}/{pc['subtype']}).")
+    if not w.has_key:
+        print("  Kayitli oturum anahtari yok: oyunda karakter secimine cikip tekrar gir.")
+    return w
 
 
 # --------------------------------------------------------------------------- #
@@ -345,7 +330,7 @@ def log_row(slot: int, frm: int, result: str, scroll_slot: int, source: str = "e
 
 
 def resolve_result(cfg: dict, ctl: Control, screen: Screen, slot: int,
-                   listener: PacketListener | None) -> tuple[str, str, str]:
+                   listener) -> tuple[str, str, str]:
     """
     Denemenin sonucunu dondurur: (sonuc, kaynak, item_adi)
     sonuc: "ok" | "burn" | "error:<aciklama>"
@@ -355,16 +340,16 @@ def resolve_result(cfg: dict, ctl: Control, screen: Screen, slot: int,
         ctl.sleep(d["result_wait"])
         return ("burn" if screen_burned(cfg, ctl, screen, slot) else "ok"), "ekran", ""
 
-    sn = cfg["sniffer"]
-    ev = listener.wait(ctl, sn["timeout"])
+    sn = cfg["packet"]
+    ev = listener.wait(sn["timeout"], ctl.check)
     if ev is None:
-        print("   ! Sniffer'dan paket gelmedi, ekrandan kontrol ediliyor.")
+        print("   ! Sonuc paketi gelmedi, ekrandan kontrol ediliyor.")
         ctl.sleep(max(0.0, d["result_wait"] - sn["timeout"]))
         return ("burn" if screen_burned(cfg, ctl, screen, slot) else "ok"), "ekran", ""
 
-    item = ev.get("item_name") or (str(ev["item_id"]) if ev.get("item_id") else "")
+    item = str(ev["item_id"]) if ev.get("item_id") else ""
     if ev.get("result") == "error":
-        return f"error:{ev.get('error') or 'kod ' + str(ev.get('code'))}", "paket", item
+        return f"error:{ev.get('error')}", "paket", item
 
     ctl.sleep(sn["after_packet"])
     result = "ok" if ev.get("result") == "success" else "burn"
@@ -377,7 +362,7 @@ def resolve_result(cfg: dict, ctl: Control, screen: Screen, slot: int,
 
 
 def run(cfg: dict, slots: list[int], start: int, target: int, countdown: int,
-        use_sniffer: bool = False) -> None:
+        use_packet: bool = False) -> None:
     scroll_slots = {int(r["slot"]) for r in cfg["scrolls"]}
     bad = scroll_slots & set(slots)
     if bad:
@@ -388,10 +373,7 @@ def run(cfg: dict, slots: list[int], start: int, target: int, countdown: int,
     screen = Screen(cfg)
     ctl = Control()
     ctl.start()
-    listener = PacketListener(cfg["sniffer"]["port"]) if use_sniffer else None
-    if listener:
-        print(f"Sniffer dogrulamasi acik (udp 127.0.0.1:{cfg['sniffer']['port']}). "
-              "market_sniffer.py calisiyor olmali.")
+    listener = make_watcher(cfg) if use_packet else None
 
     print(f"{len(slots)} slot, +{start} -> +{target}. Anvil penceresini ac ve oyuna gec.")
     for i in range(countdown, 0, -1):
@@ -433,7 +415,7 @@ def run(cfg: dict, slots: list[int], start: int, target: int, countdown: int,
                 stats[source] += 1
                 rec = tries_by_level.setdefault(level, [0, 0])
                 rec[0] += 1
-                tag = f"[{source}]" + (f" {item}" if item else "")
+                tag = f"[{source}]" + (f" item {item}" if item else "")
                 if result == "burn":
                     stats["burn"] += 1
                     log_row(slot, level, "YANDI", scroll_slot, source, item)
@@ -459,6 +441,8 @@ def run(cfg: dict, slots: list[int], start: int, target: int, countdown: int,
             n, ok = tries_by_level[lv]
             print(f"  +{lv} -> +{lv + 1}: {ok}/{n}  (%{100 * ok / n:.0f})")
         print(f"Log: {LOG_PATH}")
+        if listener:
+            listener.stop()
 
 
 # --------------------------------------------------------------------------- #
@@ -563,21 +547,23 @@ def check(hover: bool) -> None:
     print("\nBos slotlar '.' cikmiyorsa config.json'daki empty_threshold'u ayarla.")
 
 
-def listen(port: int) -> None:
-    """Sniffer'dan gelen upgrade olaylarini ekrana basar (elle upgrade yaparak test icin)."""
-    listener = PacketListener(port)
-    ctl = Control()
-    print(f"udp 127.0.0.1:{port} dinleniyor. market_sniffer.py'yi calistir ve oyunda elle bir upgrade yap. "
-          "Cikis: Ctrl+C")
+def listen(debug: bool) -> None:
+    """Upgrade sonuc paketlerini ekrana basar (oyunda elle upgrade yaparak test icin)."""
+    cfg = load_config() if CONFIG_PATH.exists() else json.loads(json.dumps(DEFAULT_CONFIG))
+    w = make_watcher(cfg, debug)
+    if debug:
+        print("Debug acik: tum cozulmus paketlerin ozeti upgrade_debug.log dosyasina yaziliyor.")
+    print("Oyunda elle bir upgrade yap. Cikis: Ctrl+C")
     try:
         while True:
-            ev = listener.wait(ctl, 3600)
+            ev = w.wait(3600)
             if ev:
-                print(f"{datetime.now():%H:%M:%S}  sonuc={ev.get('result'):<7} kod={ev.get('code')} "
-                      f"item={ev.get('item_name') or ev.get('item_id')} pos={ev.get('pos')} "
-                      f"{ev.get('error', '')}")
+                print(f"{datetime.now():%H:%M:%S}  sonuc={ev['result']:<7} kod={ev['code']} "
+                      f"item={ev['item_id']} pos={ev['pos']} {ev['error']}")
     except KeyboardInterrupt:
         pass
+    finally:
+        w.stop()
 
 
 def main() -> None:
@@ -592,9 +578,10 @@ def main() -> None:
     r.add_argument("--start", type=int, default=0, help="item'larin su anki seviyesi (varsayilan 0)")
     r.add_argument("--target", type=int, required=True, help="hedef seviye, ornek 7")
     r.add_argument("--countdown", type=int, default=5, help="baslamadan once bekleme (sn)")
-    r.add_argument("--sniffer", action="store_true",
-                   help="sonucu market_sniffer.py'den gelen paketle dogrula")
-    sub.add_parser("listen", help="sniffer'dan gelen upgrade olaylarini goster")
+    r.add_argument("--packet", action="store_true",
+                   help="sonucu ag paketinden dogrula (TShark gerekir)")
+    ls = sub.add_parser("listen", help="upgrade sonuc paketlerini goster")
+    ls.add_argument("--debug", action="store_true", help="tum paket ozetlerini upgrade_debug.log'a yaz")
     a = p.parse_args()
 
     if a.cmd == "calibrate":
@@ -602,10 +589,9 @@ def main() -> None:
     elif a.cmd == "check":
         check(a.hover)
     elif a.cmd == "listen":
-        port = load_config()["sniffer"]["port"] if CONFIG_PATH.exists() else DEFAULT_CONFIG["sniffer"]["port"]
-        listen(port)
+        listen(a.debug)
     else:
-        run(load_config(), parse_slots(a.slots), a.start, a.target, a.countdown, a.sniffer)
+        run(load_config(), parse_slots(a.slots), a.start, a.target, a.countdown, a.packet)
 
 
 if __name__ == "__main__":

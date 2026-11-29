@@ -19,7 +19,6 @@ import re
 import time
 import json
 import struct
-import socket
 import subprocess
 import threading
 from collections import defaultdict, deque
@@ -59,18 +58,6 @@ PENDING_KEY_CANDIDATES = defaultdict(list)
 MERCHANT_NAMES = {}                      # merchant_id -> isim
 RECENT_SERVER_PACKETS = deque(maxlen=4000)
 _NAME_RE = re.compile(r"^[0-9A-Za-zÇĞİÖŞÜçğıöşü_\-\[\]\.]{3,21}$")
-
-# Upgrade Sonucu (Opcode 0x5B WIZ_ITEM_UPGRADE / 0x02 ITEM_UPGRADE)
-# Sonuç upgrade makrosuna yerel UDP ile bildirilir (yalnızca 127.0.0.1, oyuna paket gönderilmez).
-# Sunucu sürümüne göre farklıysa ortam değişkenleriyle değiştirilebilir.
-UPGRADE_OPCODE = int(os.environ.get("KO_UPGRADE_OPCODE", "0x5B"), 0)
-UPGRADE_SUBTYPE = int(os.environ.get("KO_UPGRADE_SUBTYPE", "0x02"), 0)
-UPGRADE_NOTIFY_ADDR = ("127.0.0.1", int(os.environ.get("KO_UPGRADE_PORT", "47777")))
-UPGRADE_RESULTS = {0: "fail", 1: "success"}
-UPGRADE_ERRORS = {2: "ticaret/pazar acik", 3: "yetersiz coin", 4: "item/scroll uyumsuz", 5: "kiralik item"}
-UPGRADE_DEBUG = os.environ.get("KO_UPGRADE_DEBUG", "") == "1"
-UPGRADE_DEBUG_LOG = os.path.join(BASE_DIR, "upgrade_debug.log")
-_upgrade_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
 # Renkler
 C_RESET = "\033[0m"
@@ -587,56 +574,6 @@ def parse_merchant(data: bytes, direction: str, now_str: str, server_channel: st
 
     return False
 
-def parse_item_upgrade(data: bytes, direction: str, now_str: str):
-    """
-    Opcode 0x5B Subtype 0x02: Anvil upgrade sonucu (SERVER -> CLIENT).
-    [0x5B][0x02][result:1] ardından 10 x ([item_id:4][pos:1]) (yalnızca 0/1 sonuçlarında)
-    result: 0 = yandı, 1 = başarılı, 2+ = hata (ticaret, coin, uyumsuzluk...)
-    """
-    if len(data) < 3 or data[0] != UPGRADE_OPCODE or data[1] != UPGRADE_SUBTYPE:
-        return False
-    if "SERVER" not in direction:
-        return True
-
-    code = data[2]
-    item_id, pos = 0, -1
-    if code in UPGRADE_RESULTS and len(data) >= 8:
-        item_id = struct.unpack('<I', data[3:7])[0]
-        pos = data[7]
-    item_name = items_db.resolve_item_name(item_id) if item_id else ""
-
-    event = {
-        "t": time.time(),
-        "result": UPGRADE_RESULTS.get(code, "error"),
-        "code": code,
-        "error": UPGRADE_ERRORS.get(code, "") if code not in UPGRADE_RESULTS else "",
-        "item_id": item_id,
-        "item_name": item_name,
-        "pos": pos,
-        "raw": data[:64].hex(),
-    }
-    try:
-        _upgrade_sock.sendto(json.dumps(event).encode("utf-8"), UPGRADE_NOTIFY_ADDR)
-    except OSError:
-        pass
-
-    if code == 1:
-        print(f"[{now_str}] ⚒️  {C_GREEN}[UPGRADE BAŞARILI]{C_RESET} {item_name or item_id}", flush=True)
-    elif code == 0:
-        print(f"[{now_str}] ⚒️  {C_RED}[UPGRADE YANDI]{C_RESET} {item_name or item_id}", flush=True)
-    else:
-        print(f"[{now_str}] ⚒️  {C_YELLOW}[UPGRADE HATA {code}]{C_RESET} {event['error']}", flush=True)
-    return True
-
-def _upgrade_debug_dump(data: bytes, direction: str, now_str: str):
-    """KO_UPGRADE_DEBUG=1 iken tüm çözülmüş paketlerin özetini dosyaya yazar (opcode tespiti için)."""
-    try:
-        with open(UPGRADE_DEBUG_LOG, "a", encoding="utf-8") as f:
-            sub = f"{data[1]:02X}" if len(data) > 1 else "--"
-            f.write(f"{now_str} {direction:<24} op={data[0]:02X} sub={sub} len={len(data):<5} {data[:48].hex(' ')}\n")
-    except Exception:
-        pass
-
 def process_single_packet(packet: bytes, direction: str, now_str: str, server_channel: str = "Zero 1", stream_id: int = 0, client_ip: str = ""):
     """Paketi deşifre eder, sıkıştırmayı açar ve uygun dedektöre yönlendirir."""
     if len(packet) == 0:
@@ -678,16 +615,9 @@ def process_single_packet(packet: bytes, direction: str, now_str: str, server_ch
     if "SERVER" in direction:
         RECENT_SERVER_PACKETS.append(bytes(decrypted))
 
-    if UPGRADE_DEBUG:
-        _upgrade_debug_dump(decrypted, direction, now_str)
-
     # 3. Pazar Paketleri (Opcode 0x68)
     if decrypted[0] == 0x68:
         parse_merchant(decrypted, direction, now_str, server_channel)
-
-    # 4. Upgrade Sonucu (Opcode 0x5B)
-    elif decrypted[0] == UPGRADE_OPCODE:
-        parse_item_upgrade(decrypted, direction, now_str)
 
 def find_tshark():
     """Sistemde TShark yolunu tespit eder."""
@@ -753,10 +683,6 @@ def start_sniffer(interface=None):
     print(f"[*] Dinlenen Portlar: 15001-15200 (TCP)")
     print(f"[*] Ağ Arayüzü: #{interface} | TShark: {tshark_bin}")
     print(f"[*] Menissiah & Pazar Paketleri Dinleniyor...")
-    print(f"[*] Upgrade sonuçları makroya bildiriliyor: udp://{UPGRADE_NOTIFY_ADDR[0]}:{UPGRADE_NOTIFY_ADDR[1]}"
-          f" (opcode 0x{UPGRADE_OPCODE:02X}/0x{UPGRADE_SUBTYPE:02X})")
-    if UPGRADE_DEBUG:
-        print(f"[*] KO_UPGRADE_DEBUG açık: paket özetleri -> {UPGRADE_DEBUG_LOG}")
     print(f"[*] Önemli İpucu: Karakter seçimine çıkıp tekrar girmeniz veya")
     print(f"    gate'ten geçmeniz durumunda oturum anahtarı otomatik yakalanır.")
     print(f"[*] Çıkmak için Ctrl+C tuşlarına basabilirsiniz.\n")
