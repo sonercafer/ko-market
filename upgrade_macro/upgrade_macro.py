@@ -89,6 +89,50 @@ class StopMacro(Exception):
     pass
 
 
+class InputBlocked(Exception):
+    pass
+
+
+INPUT_BLOCKED_MSG = """
+!!! Fare girdisi oyuna ulasmiyor (imlec istenen yere gitmedi).
+    1) Komut istemini 'Yonetici olarak calistir' ile ac ve tekrar dene.
+    2) Zaten yoneticiysen: oyunun koruma yazilimi yazilimla uretilen fare/klavye
+       girdisini engelliyor. Bu durumda ekran+fare makrosu bu oyunda calismaz.
+"""
+
+
+def is_admin() -> bool:
+    if sys.platform != "win32":
+        return True
+    import ctypes
+
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return True
+
+
+def ensure_admin() -> None:
+    """Yonetici degilsek uyar ve yonetici olarak yeniden baslatmayi teklif et."""
+    if is_admin():
+        return
+    print("! Bu komut istemi YONETICI degil. Oyun yonetici olarak calistigi icin Windows,")
+    print("  makronun fare tiklamalarini oyun penceresine iletmez.")
+    ans = input("Yonetici olarak yeniden baslatilsin mi? (e/h) [e]: ").strip().lower()
+    if ans in ("", "e", "evet", "y"):
+        import ctypes
+        import subprocess
+
+        params = subprocess.list2cmdline([str(Path(__file__).resolve())] + sys.argv[1:])
+        # /k: islem bitince pencere kapanmasin, cikti okunabilsin
+        rc = ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", "cmd.exe", f'/k cd /d "{BASE}" && "{sys.executable}" {params}', None, 1)
+        if rc <= 32:
+            print("Yeniden baslatilamadi (UAC reddedildi?). Komut istemini elle yonetici olarak ac.")
+        sys.exit(0)
+    print("Devam ediliyor; tiklamalar oyuna ulasmayabilir.\n")
+
+
 # --------------------------------------------------------------------------- #
 # Yardimcilar
 # --------------------------------------------------------------------------- #
@@ -197,6 +241,9 @@ def press(x: int, y: int, button: str = "left") -> None:
     g = gui()
     g.moveTo(x, y, duration=0.1)
     time.sleep(0.08)
+    cx, cy = g.position()
+    if abs(cx - x) > 3 or abs(cy - y) > 3:
+        raise InputBlocked
     g.mouseDown(button=button)
     time.sleep(0.07)
     g.mouseUp(button=button)
@@ -515,10 +562,23 @@ def run(cfg: dict, slots: list[int] | None, start: int, target: int, countdown: 
     for i in range(countdown, 0, -1):
         print(f"  {i}...", end="\r")
         time.sleep(1)
-    # Ilk tik oyun penceresini one getirsin diye bos noktaya bir kez tikla
-    if cfg.get("park"):
-        press(*cfg["park"])
-        time.sleep(0.3)
+    # Ilk tik oyun penceresini one getirsin diye bos noktaya bir kez tikla;
+    # ayni zamanda girdinin oyuna ulasip ulasmadigini test eder.
+    try:
+        if cfg.get("park"):
+            press(*cfg["park"])
+            time.sleep(0.3)
+            x0, y0 = slot_center(cfg, 1)
+            gui().moveTo(x0, y0, duration=0.1)
+            time.sleep(0.1)
+            cx, cy = gui().position()
+            if abs(cx - x0) > 3 or abs(cy - y0) > 3:
+                raise InputBlocked
+    except InputBlocked:
+        print(INPUT_BLOCKED_MSG)
+        if listener:
+            listener.stop()
+        return
 
     if not slots:
         slots = select_slots(cfg, screen, count or INV_SLOTS)
@@ -596,6 +656,8 @@ def run(cfg: dict, slots: list[int] | None, start: int, target: int, countdown: 
                 print(f"Slot {slot:2d}: hedef +{target} tamam")
     except StopMacro:
         print("Kullanici durdurdu.")
+    except InputBlocked:
+        print(INPUT_BLOCKED_MSG)
     finally:
         print("\n--- Ozet ---")
         print(f"Deneme: {stats['try']}  Basarili: {stats['ok']}  Yanan: {stats['burn']}  "
@@ -829,6 +891,9 @@ def main() -> None:
     ls.add_argument("-i", "--interface", help="TShark ag arayuzu numarasi (config'e kaydedilir)")
     sub.add_parser("interfaces", help="TShark ag arayuzlerini listele")
     a = p.parse_args()
+
+    if a.cmd in ("calibrate", "check", "run", "listen"):
+        ensure_admin()
 
     if a.cmd == "calibrate":
         calibrate()
