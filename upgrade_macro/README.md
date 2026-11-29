@@ -1,6 +1,6 @@
 # Upgrade Makrosu
 
-Magic Anvil'de item'lari hedef seviyeye (+N) kadar sirayla basan ekran + fare makrosu.
+Magic Anvil'de item'lari sirayla basan ekran + fare makrosu (varsayilan: her item'a birer kez, katman katman).
 Oyuna, bellege veya aga dokunmaz; ekran goruntusu alir ve normal fare tiklamasi gonderir.
 
 > **Uyari:** Resmi sunucularda (NTTGame/USKO) her turlu otomasyon kullanim sartlarina aykiridir
@@ -40,6 +40,10 @@ python upgrade_macro.py run
   mantiksizsa uyarir; fare 1/7/22/28. slotlara gider, dogruysa F8. Sonra scroll slotunu sorar.
 - **check**: 28 slotun bos/dolu durumunu basar ve `check_grid.png` kaydeder: sari kareler slotlara
   tam oturmali, yesil = bos, kirmizi = dolu. Oturmuyorsa calibrate'i tekrarla.
+- **Basma sirasi** (varsayilan: katman katman): her item'a sirayla **birer kez** basilir.
+  Hedef = baslangic + 1 ise (varsayilan) tek tur yapilir ve biter. Hedef daha yuksekse turlar halinde
+  devam eder: once hepsi +1->+2, sonra hayatta kalanlar +2->+3 ... Eski davranis (bir item'i hedefe kadar
+  bas, sonra digerine gec): `run --order item`.
 - **run**: Kac item basilacagini, baslangic/hedef seviyeyi ve paket dogrulamasini sorar. Envanteri
   1'den 28'e gezip scroll disindaki ilk N dolu slotu secer, fareyi bu slotlarin uzerinden gecirir;
   dogruysa **F8**, degilse **F12**. Soru sormadan: `run --count 8 --start 0 --target 7 --packet`.

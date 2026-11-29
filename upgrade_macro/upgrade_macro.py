@@ -9,6 +9,8 @@ Komutlar:
     python upgrade_macro.py calibrate                  # koordinatlari kaydet
     python upgrade_macro.py check [--hover]            # bos/dolu slot testi + check_grid.png
     python upgrade_macro.py run                        # soru sorarak baslat (kac item, seviye...)
+    (varsayilan sira: katman katman; her item'a sirayla birer kez basilir, hedef yuksekse turlar
+     halinde devam eder. Eski davranis: --order item)
     python upgrade_macro.py run --count 8 --start 0 --target 7 --packet
     python upgrade_macro.py run --slots 1-5,9 --target 7            # slotlari elle ver
     python upgrade_macro.py listen [--debug]           # paket izlemeyi test et
@@ -647,7 +649,8 @@ def select_slots(cfg: dict, screen: Screen, count: int) -> list[int]:
 
 
 def run(cfg: dict, slots: list[int] | None, start: int, target: int, countdown: int,
-        use_packet: bool = False, count: int | None = None, reopen: bool = False) -> None:
+        use_packet: bool = False, count: int | None = None, reopen: bool = False,
+        order: str = "layer") -> None:
     if reopen and not (cfg["reopen"].get("npc") and cfg["reopen"].get("menu")):
         sys.exit("Anvil dongusu icin once:  python upgrade_macro.py calibrate-npc")
     scroll_slots = {int(r["slot"]) for r in cfg["scrolls"]}
@@ -726,68 +729,106 @@ def run(cfg: dict, slots: list[int] | None, start: int, target: int, countdown: 
         screen.update_threshold()
 
     ctl.start()
-    print(f"{len(slots)} slot, +{start} -> +{target} basliyor"
-          f"{' (anvil dongusu: ESC + yeniden ac)' if reopen else ''}. F9 duraklat, F12 durdur.")
+    mode = "katman katman (her item'a sirayla birer kez)" if order == "layer" else "item item (hedefe kadar)"
+    print(f"{len(slots)} slot, +{start} -> +{target}, {mode}"
+          f"{', anvil dongusu' if reopen else ''}. F9 duraklat, F12 durdur.")
 
     stats = {"try": 0, "ok": 0, "burn": 0, "done": 0, "paket": 0, "ekran": 0}
     tries_by_level: dict[int, list[int]] = {}
 
-    try:
-        for slot in slots:
-            level = start
-            screen.park_mouse()
-            if screen.is_empty(slot):
-                print(f"Slot {slot:2d}: bos, atlaniyor")
-                continue
-            while level < target:
-                ctl.check()
-                scroll_slot = scroll_for_level(cfg, level)
-                if scroll_slot is None:
-                    print(f"+{level} icin scroll tanimli degil (config.json > scrolls). Duruyor.")
-                    return
-                screen.park_mouse()
-                if screen.is_empty(scroll_slot):
-                    if reopen and not anvil_visible(cfg, screen):
-                        print("Anvil acik gorunmuyor (acilamadi ya da scroll bitti). Duruyor.")
-                    else:
-                        print(f"Slot {scroll_slot}'daki scroll bitti. Duruyor.")
-                    return
+    class Halt(Exception):
+        pass
 
-                if listener:
-                    listener.drain()
-                do_upgrade(cfg, ctl, slot, scroll_slot)
-                if reopen:
-                    # Sonucu bekleme: ESC ile kapat, hemen yeniden ac
-                    close_anvil(cfg, ctl)
-                    open_anvil(cfg, ctl)
-                    if not ensure_anvil_open(cfg, ctl, screen, tries=1):
-                        print("Anvil yeniden acilamadi. NPC/menu noktasi veya kamera degismis olabilir. Duruyor.")
-                        return
-                result, source, item = resolve_result(cfg, ctl, screen, slot, listener, reopened=reopen)
-
-                if result.startswith("error:"):
-                    print(f"Slot {slot:2d}: sunucu upgrade'i reddetti ({result[6:]}). Duruyor.")
-                    log_row(slot, level, "HATA", scroll_slot, source, item)
-                    return
-
-                stats["try"] += 1
-                stats[source] += 1
-                rec = tries_by_level.setdefault(level, [0, 0])
-                rec[0] += 1
-                tag = f"[{source}]" + (f" item {item}" if item else "")
-                if result == "burn":
-                    stats["burn"] += 1
-                    log_row(slot, level, "YANDI", scroll_slot, source, item)
-                    print(f"Slot {slot:2d}: +{level} -> +{level + 1}  YANDI  {tag}")
-                    break
-                rec[1] += 1
-                stats["ok"] += 1
-                log_row(slot, level, "BASARILI", scroll_slot, source, item)
-                level += 1
-                print(f"Slot {slot:2d}: +{level - 1} -> +{level}  basarili  {tag}")
+    def attempt(slot: int, level: int) -> str:
+        """Tek deneme. 'ok' | 'burn' doner; durulmasi gerekiyorsa Halt firlatir."""
+        ctl.check()
+        scroll_slot = scroll_for_level(cfg, level)
+        if scroll_slot is None:
+            print(f"+{level} icin scroll tanimli degil (config.json > scrolls). Duruyor.")
+            raise Halt
+        screen.park_mouse()
+        if screen.is_empty(scroll_slot):
+            if reopen and not anvil_visible(cfg, screen):
+                print("Anvil acik gorunmuyor (acilamadi ya da scroll bitti). Duruyor.")
             else:
-                stats["done"] += 1
-                print(f"Slot {slot:2d}: hedef +{target} tamam")
+                print(f"Slot {scroll_slot}'daki scroll bitti. Duruyor.")
+            raise Halt
+
+        if listener:
+            listener.drain()
+        do_upgrade(cfg, ctl, slot, scroll_slot)
+        if reopen:
+            # Sonucu bekleme: ESC ile kapat, hemen yeniden ac
+            close_anvil(cfg, ctl)
+            open_anvil(cfg, ctl)
+            if not ensure_anvil_open(cfg, ctl, screen, tries=1):
+                print("Anvil yeniden acilamadi. NPC/menu noktasi veya kamera degismis olabilir. Duruyor.")
+                raise Halt
+        result, source, item = resolve_result(cfg, ctl, screen, slot, listener, reopened=reopen)
+
+        if result.startswith("error:"):
+            print(f"Slot {slot:2d}: sunucu upgrade'i reddetti ({result[6:]}). Duruyor.")
+            log_row(slot, level, "HATA", scroll_slot, source, item)
+            raise Halt
+
+        stats["try"] += 1
+        stats[source] += 1
+        rec = tries_by_level.setdefault(level, [0, 0])
+        rec[0] += 1
+        tag = f"[{source}]" + (f" item {item}" if item else "")
+        if result == "burn":
+            stats["burn"] += 1
+            log_row(slot, level, "YANDI", scroll_slot, source, item)
+            print(f"Slot {slot:2d}: +{level} -> +{level + 1}  YANDI  {tag}")
+            return "burn"
+        rec[1] += 1
+        stats["ok"] += 1
+        log_row(slot, level, "BASARILI", scroll_slot, source, item)
+        print(f"Slot {slot:2d}: +{level} -> +{level + 1}  basarili  {tag}")
+        return "ok"
+
+    # Bos slotlari bastan ele
+    screen.park_mouse()
+    alive = []
+    for slot in slots:
+        if screen.is_empty(slot):
+            print(f"Slot {slot:2d}: bos, atlaniyor")
+        else:
+            alive.append(slot)
+    levels = {slot: start for slot in alive}
+
+    try:
+        if order == "item":
+            # Bir item'i hedefe kadar bas, sonra digerine gec
+            for slot in alive:
+                while levels[slot] < target:
+                    if attempt(slot, levels[slot]) == "burn":
+                        break
+                    levels[slot] += 1
+                else:
+                    stats["done"] += 1
+                    print(f"Slot {slot:2d}: hedef +{target} tamam")
+        else:
+            # Katman katman: her turda hayattaki her item'a birer kez bas
+            rnd = 0
+            while alive:
+                rnd += 1
+                lv = min(levels[s_] for s_ in alive)
+                print(f"\n=== Tur {rnd}: {len(alive)} item (+{lv} -> +{lv + 1}) ===")
+                survivors = []
+                for slot in alive:
+                    if attempt(slot, levels[slot]) == "burn":
+                        continue
+                    levels[slot] += 1
+                    if levels[slot] >= target:
+                        stats["done"] += 1
+                    else:
+                        survivors.append(slot)
+                alive = survivors
+            if target - start > 1 or stats["done"]:
+                print(f"\nHedef +{target}'e ulasan: {stats['done']} item")
+    except Halt:
+        pass
     except StopMacro:
         print("Kullanici durdurdu.")
     except InputBlocked:
@@ -1046,6 +1087,9 @@ def main() -> None:
     r.add_argument("--start", type=int, help="item'larin su anki seviyesi")
     r.add_argument("--target", type=int, help="hedef seviye, ornek 7")
     r.add_argument("--countdown", type=int, default=5, help="baslamadan once bekleme (sn)")
+    r.add_argument("--order", choices=["layer", "item"], default="layer",
+                   help="layer: her turda tum item'lara birer kez bas (varsayilan); "
+                        "item: bir item'i hedefe kadar bas, sonra digerine gec")
     r.add_argument("--packet", action="store_true",
                    help="sonucu ag paketinden dogrula (TShark gerekir)")
     r.add_argument("-i", "--interface", help="TShark ag arayuzu numarasi (config'e kaydedilir)")
@@ -1082,11 +1126,11 @@ def main() -> None:
         if start is None:
             start = ask("Item'larin su anki seviyesi (+)?", 0) if interactive or target is None else 0
         if target is None:
-            target = ask("Hedef seviye (+)?", 7)
+            target = ask("Hedef seviye (+)? (baslangic+1 = her item'a bir kez bas)", start + 1)
         if interactive and not packet:
             packet = ask("Sonuc paketle dogrulansin mi? (e/h)", "e").lower().startswith("e")
         reopen = bool(cfg["reopen"].get("enabled")) and not a.no_reopen
-        run(cfg, slots, start, target, a.countdown, packet, count, reopen)
+        run(cfg, slots, start, target, a.countdown, packet, count, reopen, a.order)
 
 
 if __name__ == "__main__":
