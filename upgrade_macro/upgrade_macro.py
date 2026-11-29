@@ -15,6 +15,7 @@ Komutlar:
     python upgrade_macro.py run --slots 1-5,9 --target 7            # slotlari elle ver
     python upgrade_macro.py listen [--debug]           # paket izlemeyi test et
     python upgrade_macro.py calibrate-npc              # anvil NPC + 'Upgrade Item' noktasi
+    python upgrade_macro.py hizli                      # en hizli mod: ekran/ag yok, F8 ile tur
 
 Anvil dongusu (calibrate-npc sonrasi acik): her denemeden sonra ESC ile anvil kapatilir,
 NPC'ye sag tik -> 'Upgrade Item' ile tekrar acilir; sonuc animasyonu beklenmez.
@@ -1074,6 +1075,28 @@ def listen(debug: bool, interface: str | None) -> None:
         w.stop()
 
 
+def hizli(count: int | None, slots_text: str | None) -> None:
+    from fast_mode import FastRunner
+
+    cfg = load_config()
+    ro = cfg["reopen"]
+    if not (ro.get("npc") and ro.get("menu")):
+        sys.exit("Once anvil NPC'sini kalibre et:  python upgrade_macro.py calibrate-npc")
+    warn = grid_warnings(cfg)
+    if warn:
+        sys.exit("Kalibrasyon hatali: " + " ".join(warn))
+    scroll_slots = {int(r["slot"]) for r in cfg["scrolls"]}
+    if slots_text:
+        slots = [s_ for s_ in parse_slots(slots_text) if s_ not in scroll_slots]
+    else:
+        if count is None:
+            count = ask("Kac item basilacak? (1. slottan itibaren sirali)", 8)
+        slots = [s_ for s_ in range(1, INV_SLOTS + 1) if s_ not in scroll_slots][:count]
+    if not slots:
+        sys.exit("Basilacak slot yok.")
+    FastRunner(cfg, slots, slot_center, save_config).loop()
+
+
 def main() -> None:
     set_dpi_aware()
     p = argparse.ArgumentParser(description="Knight Online upgrade makrosu")
@@ -1096,13 +1119,16 @@ def main() -> None:
     r.add_argument("--no-reopen", action="store_true",
                    help="anvil dongusunu kapat (ESC + yeniden acma yapma)")
     sub.add_parser("calibrate-npc", help="anvil NPC'si ve 'Upgrade Item' noktasini kaydet")
+    hz = sub.add_parser("hizli", help="en hizli mod: ekran goruntusu/ag yok, F8 ile her item'a birer kez")
+    hz.add_argument("--count", type=int, help="kac item (1. slottan itibaren, scroll slotu atlanir)")
+    hz.add_argument("--slots", help="slotlari elle ver, ornek: 1-12 veya 1-5,9")
     ls = sub.add_parser("listen", help="upgrade sonuc paketlerini ve paket durumunu goster")
     ls.add_argument("--debug", action="store_true", help="tum paket ozetlerini upgrade_debug.log'a yaz")
     ls.add_argument("-i", "--interface", help="TShark ag arayuzu numarasi (config'e kaydedilir)")
     sub.add_parser("interfaces", help="TShark ag arayuzlerini listele")
     a = p.parse_args()
 
-    if a.cmd in ("calibrate", "calibrate-npc", "check", "run", "listen"):
+    if a.cmd in ("calibrate", "calibrate-npc", "check", "run", "listen", "hizli"):
         ensure_admin()
 
     if a.cmd == "calibrate":
@@ -1115,6 +1141,8 @@ def main() -> None:
         listen(a.debug, a.interface)
     elif a.cmd == "interfaces":
         show_interfaces()
+    elif a.cmd == "hizli":
+        hizli(a.count, a.slots)
     else:
         cfg = load_config()
         apply_interface(cfg, a.interface)

@@ -54,6 +54,32 @@ Calisirken: **F9** duraklat/devam, **F12** durdur, fareyi sol ust koseye goturme
 
 Her deneme `upgrade_log.csv` dosyasina yazilir; bitince seviye bazinda basari orani ozetlenir.
 
+## Hizli mod (`hizli`) - en yuksek hiz
+
+Ekran goruntusu almaz, agi dinlemez, sonucu kontrol etmez. Kalibre edilmis noktalara en yuksek hizda tiklar.
+Her **F8** bir tur basar: her item'a sirayla birer kez
+(NPC'ye sag tik -> Upgrade Item -> item -> scroll -> Confirm (-> OK) -> ESC).
+
+```
+python upgrade_macro.py hizli                 # kac item oldugunu sorar
+python upgrade_macro.py hizli --count 12
+python upgrade_macro.py hizli --slots 1-10,15
+```
+
+| Tus | Islem |
+|---|---|
+| F8 | Bir tur bas (tur sirasinda basilan fazladan F8 yok sayilir) |
+| F9 | Turu yarida kes |
+| F6 / F7 | Yavaslat (+%25) / hizlandir (-%20); ayar `config.json > hizli.scale` olarak kaydedilir |
+| F12 | Cik |
+
+- Ekran okumadigi icin item'larin **1. slottan itibaren sirali** dizildigini varsayar, scroll slotunu atlar.
+  Yanan item'in bos kalan slotuna da tiklanir (zararsiz).
+- Tur anvil **kapaliyken** baslar ve kapali biter.
+- Gerekli kalibrasyon: `calibrate` (envanter, Confirm, OK) ve `calibrate-npc` (NPC, Upgrade Item).
+- Tiklama kaciriyorsa F6 ile yavaslat. En cok zaman alan adimlar anvil'in acilmasi:
+  `hizli.after_npc` (menu) ve `hizli.after_menu` (anvil penceresi). Bunlar sunucu gecikmesine baglidir.
+
 ## Anvil dongusu (ESC + yeniden ac)
 
 Her denemeden sonra sonuc animasyonunu beklemek yerine anvil ESC ile kapatilir, NPC'ye sag tik ->
