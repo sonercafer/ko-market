@@ -40,3 +40,8 @@ env/
 # Logs
 *.log
 tshark_debug.log
+
+# Upgrade makrosu (kisisel kalibrasyon ve log)
+upgrade_macro/config.json
+upgrade_macro/empty_slot.png
+upgrade_macro/upgrade_log.csv
