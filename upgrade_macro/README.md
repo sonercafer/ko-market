@@ -50,6 +50,26 @@ Calisirken: **F9** duraklat/devam, **F12** durdur, fareyi sol ust koseye goturme
 
 Her deneme `upgrade_log.csv` dosyasina yazilir; bitince seviye bazinda basari orani ozetlenir.
 
+## Anvil dongusu (ESC + yeniden ac)
+
+Her denemeden sonra sonuc animasyonunu beklemek yerine anvil ESC ile kapatilir, NPC'ye sag tik ->
+**Upgrade Item** ile yeniden acilir ve kalinan yerden devam edilir. Karakter anvil'in yaninda durmali.
+
+```
+python upgrade_macro.py calibrate-npc
+python upgrade_macro.py run
+```
+
+- `calibrate-npc`: anvil kapaliyken fareyi NPC'nin ustune getirip F8; sonra kendin sag tikla ve menudeki
+  **Upgrade Item** seceneginin ustunde F8. Ardindan test eder: makro anvil'i acar, acildiysa F8 ile onaylarsin
+  ve "anvil acik" goruntusu (`anvil_open.png`) kaydedilir. Makro anvil'in acik olup olmadigini buna gore anlar.
+- Bir kez kalibre edilince her `run`'da otomatik acik. Kapatmak icin: `run --no-reopen`.
+- **Kamerayi ve karakteri oynatma**: NPC noktasi ekrandaki yere gore kaydedilir.
+- Sonuc, anvil yeniden acildiginda okunur: paket modunda paket zaten gelmis olur, ekran modunda item'in
+  slotuna bakilir.
+- Anvil acilamazsa makro durur (oyun menusunu acmamak icin anvil kapaliyken ESC'ye basilmaz).
+- Beklemeler: `config.json > reopen.after_npc / after_menu / after_esc`, kapatmak icin gereken ESC sayisi `esc_count`.
+
 ## Paket ile dogrulama (`--packet`)
 
 Ekran kontrolu zamanlamaya ve esige baglidir. `--packet` ile makro kendi icinde TShark baslatir,

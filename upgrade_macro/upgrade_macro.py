@@ -12,6 +12,10 @@ Komutlar:
     python upgrade_macro.py run --count 8 --start 0 --target 7 --packet
     python upgrade_macro.py run --slots 1-5,9 --target 7            # slotlari elle ver
     python upgrade_macro.py listen [--debug]           # paket izlemeyi test et
+    python upgrade_macro.py calibrate-npc              # anvil NPC + 'Upgrade Item' noktasi
+
+Anvil dongusu (calibrate-npc sonrasi acik): her denemeden sonra ESC ile anvil kapatilir,
+NPC'ye sag tik -> 'Upgrade Item' ile tekrar acilir; sonuc animasyonu beklenmez.
 
 --packet: Makro kendi icinde TShark ile ag trafigini pasif dinler ve sunucunun
 upgrade sonuc paketini (0x5B) okur. Paket gelirse kesin sonuc paketten alinir,
@@ -40,6 +44,8 @@ CONFIG_PATH = BASE / "config.json"
 EMPTY_REF_PATH = BASE / "empty_slot.png"
 LOG_PATH = BASE / "upgrade_log.csv"
 GRID_PATH = BASE / "check_grid.png"
+ANVIL_SIG_PATH = BASE / "anvil_open.png"   # anvil acikken Confirm butonu cevresi
+SIG_W, SIG_H = 60, 24
 
 INV_COLS, INV_ROWS = 7, 4
 INV_SLOTS = INV_COLS * INV_ROWS
@@ -72,6 +78,16 @@ DEFAULT_CONFIG = {
     "sample_ratio": 0.6,
     # Sonuc bos cikarsa yanmis demeden once kac kez daha bakilsin (gecikmeli donus icin)
     "burn_recheck": 2,
+    # Anvil dongusu: Confirm -> ESC -> NPC'ye sag tik -> 'Upgrade Item' -> sonraki deneme
+    "reopen": {
+        "enabled": False,
+        "npc": None,           # anvil NPC'sinin ekrandaki yeri (sag tiklanir)
+        "menu": None,          # NPC menusundeki 'Upgrade Item' secenegi
+        "esc_count": 1,        # anvil'i kapatmak icin kac ESC
+        "after_esc": 0.5,
+        "after_npc": 0.8,
+        "after_menu": 1.0,
+    },
     # --packet ile: TShark uzerinden upgrade sonuc paketini dinleme
     "packet": {
         "interface": "6",      # TShark ag arayuzu numarasi ("tshark -D" listesi)
@@ -247,6 +263,37 @@ def press(x: int, y: int, button: str = "left") -> None:
     g.mouseDown(button=button)
     time.sleep(0.07)
     g.mouseUp(button=button)
+
+
+def press_esc() -> None:
+    """ESC tusu. Windows'ta oyunlarin okudugu tarama koduyla (scan code) gonderilir."""
+    if sys.platform != "win32":
+        gui().press("esc")
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                    ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+    class _U(ctypes.Union):
+        _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", wintypes.DWORD), ("u", _U)]
+
+    def send(flags: int) -> None:
+        inp = INPUT(type=1, u=_U(ki=KEYBDINPUT(wVk=0x1B, wScan=0x01, dwFlags=0x0008 | flags)))
+        ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+    send(0)
+    time.sleep(0.06)
+    send(0x0002)
 
 
 def drag(x1: int, y1: int, x2: int, y2: int) -> None:
@@ -463,6 +510,60 @@ def do_upgrade(cfg: dict, ctl: Control, item_slot: int, scroll_slot: int) -> Non
         ctl.sleep(d["after_ok"])
 
 
+def open_anvil(cfg: dict, ctl: Control) -> None:
+    ro = cfg["reopen"]
+    press(*ro["npc"], "right")
+    ctl.sleep(ro["after_npc"])
+    press(*ro["menu"])
+    ctl.sleep(ro["after_menu"])
+
+
+def close_anvil(cfg: dict, ctl: Control) -> None:
+    ro = cfg["reopen"]
+    for _ in range(int(ro["esc_count"])):
+        press_esc()
+        ctl.sleep(0.15)
+    ctl.sleep(ro["after_esc"])
+
+
+def _sig_region(cfg: dict) -> tuple[int, int, int, int]:
+    x, y = cfg["buttons"]["confirm"]
+    return x - SIG_W // 2, y - SIG_H // 2, SIG_W, SIG_H
+
+
+def save_anvil_signature(cfg: dict) -> None:
+    screen_park = cfg.get("park")
+    if screen_park:
+        gui().moveTo(*screen_park)
+        time.sleep(0.2)
+    gui().screenshot(region=_sig_region(cfg)).save(ANVIL_SIG_PATH)
+
+
+def anvil_visible(cfg: dict, screen: Screen) -> bool:
+    """
+    Anvil penceresi acik mi? Kayitli imza (anvil_open.png) varsa Confirm butonu cevresini onunla
+    karsilastirir; yoksa ilk scroll slotunun dolu gorunmesine bakar.
+    """
+    screen.park_mouse()
+    if ANVIL_SIG_PATH.exists():
+        import numpy as np
+        from PIL import Image
+
+        ref = np.asarray(Image.open(ANVIL_SIG_PATH).convert("RGB"), dtype=np.int16)
+        cur = np.asarray(gui().screenshot(region=_sig_region(cfg)).convert("RGB"), dtype=np.int16)
+        if cur.shape == ref.shape:
+            return float(np.abs(cur - ref).mean()) < 20
+    return not screen.is_empty(int(cfg["scrolls"][0]["slot"]))
+
+
+def ensure_anvil_open(cfg: dict, ctl: Control, screen: Screen, tries: int = 2) -> bool:
+    for _ in range(tries):
+        if anvil_visible(cfg, screen):
+            return True
+        open_anvil(cfg, ctl)
+    return anvil_visible(cfg, screen)
+
+
 def screen_burned(cfg: dict, ctl: Control, screen: Screen, slot: int) -> bool:
     screen.park_mouse()
     burned = screen.is_empty(slot)
@@ -486,28 +587,32 @@ def log_row(slot: int, frm: int, result: str, scroll_slot: int, source: str = "e
 
 
 def resolve_result(cfg: dict, ctl: Control, screen: Screen, slot: int,
-                   listener) -> tuple[str, str, str]:
+                   listener, reopened: bool = False) -> tuple[str, str, str]:
     """
     Denemenin sonucunu dondurur: (sonuc, kaynak, item_adi)
     sonuc: "ok" | "burn" | "error:<aciklama>"
+    reopened: anvil ESC ile kapatilip yeniden acildi; animasyon beklenmez.
     """
     d = cfg["delays"]
     if listener is None:
-        ctl.sleep(d["result_wait"])
+        if not reopened:
+            ctl.sleep(d["result_wait"])
         return ("burn" if screen_burned(cfg, ctl, screen, slot) else "ok"), "ekran", ""
 
     sn = cfg["packet"]
     ev = listener.wait(sn["timeout"], ctl.check)
     if ev is None:
         print("   ! Sonuc paketi gelmedi, ekrandan kontrol ediliyor.")
-        ctl.sleep(max(0.0, d["result_wait"] - sn["timeout"]))
+        if not reopened:
+            ctl.sleep(max(0.0, d["result_wait"] - sn["timeout"]))
         return ("burn" if screen_burned(cfg, ctl, screen, slot) else "ok"), "ekran", ""
 
     item = str(ev["item_id"]) if ev.get("item_id") else ""
     if ev.get("result") == "error":
         return f"error:{ev.get('error')}", "paket", item
 
-    ctl.sleep(sn["after_packet"])
+    if not reopened:
+        ctl.sleep(sn["after_packet"])
     result = "ok" if ev.get("result") == "success" else "burn"
     # Ekranla capraz kontrol: uyusmazlik kalibrasyon/zamanlama sorununa isaret eder.
     screen.park_mouse()
@@ -542,7 +647,9 @@ def select_slots(cfg: dict, screen: Screen, count: int) -> list[int]:
 
 
 def run(cfg: dict, slots: list[int] | None, start: int, target: int, countdown: int,
-        use_packet: bool = False, count: int | None = None) -> None:
+        use_packet: bool = False, count: int | None = None, reopen: bool = False) -> None:
+    if reopen and not (cfg["reopen"].get("npc") and cfg["reopen"].get("menu")):
+        sys.exit("Anvil dongusu icin once:  python upgrade_macro.py calibrate-npc")
     scroll_slots = {int(r["slot"]) for r in cfg["scrolls"]}
     if slots:
         bad = scroll_slots & set(slots)
@@ -558,16 +665,20 @@ def run(cfg: dict, slots: list[int] | None, start: int, target: int, countdown: 
     ctl = Control()
     listener = make_watcher(cfg) if use_packet else None
 
-    print("Anvil penceresini ac ve oyuna gec.")
+    if reopen:
+        print("Karakter anvil'in yaninda olsun (kamera kalibrasyondaki gibi). Oyuna gec.")
+    else:
+        print("Anvil penceresini ac ve oyuna gec.")
     for i in range(countdown, 0, -1):
         print(f"  {i}...", end="\r")
         time.sleep(1)
-    # Ilk tik oyun penceresini one getirsin diye bos noktaya bir kez tikla;
-    # ayni zamanda girdinin oyuna ulasip ulasmadigini test eder.
+    # Girdinin oyuna ulasip ulasmadigini test et. Dongu modunda anvil kapali olabilecegi icin
+    # park noktasina tiklanmaz (oyun dunyasina tiklayip karakteri yurutmemek icin).
     try:
         if cfg.get("park"):
-            press(*cfg["park"])
-            time.sleep(0.3)
+            if not reopen:
+                press(*cfg["park"])
+                time.sleep(0.3)
             x0, y0 = slot_center(cfg, 1)
             gui().moveTo(x0, y0, duration=0.1)
             time.sleep(0.1)
@@ -579,6 +690,18 @@ def run(cfg: dict, slots: list[int] | None, start: int, target: int, countdown: 
         if listener:
             listener.stop()
         return
+
+    if reopen:
+        try:
+            if not ensure_anvil_open(cfg, ctl, screen):
+                print("Anvil acilamadi ya da scroll yok. NPC/menu noktasi veya kamera degismis olabilir "
+                      "(python upgrade_macro.py calibrate-npc).")
+                if listener:
+                    listener.stop()
+                return
+        except InputBlocked:
+            print(INPUT_BLOCKED_MSG)
+            return
 
     if not slots:
         slots = select_slots(cfg, screen, count or INV_SLOTS)
@@ -603,7 +726,8 @@ def run(cfg: dict, slots: list[int] | None, start: int, target: int, countdown: 
         screen.update_threshold()
 
     ctl.start()
-    print(f"{len(slots)} slot, +{start} -> +{target} basliyor. F9 duraklat, F12 durdur.")
+    print(f"{len(slots)} slot, +{start} -> +{target} basliyor"
+          f"{' (anvil dongusu: ESC + yeniden ac)' if reopen else ''}. F9 duraklat, F12 durdur.")
 
     stats = {"try": 0, "ok": 0, "burn": 0, "done": 0, "paket": 0, "ekran": 0}
     tries_by_level: dict[int, list[int]] = {}
@@ -623,13 +747,23 @@ def run(cfg: dict, slots: list[int] | None, start: int, target: int, countdown: 
                     return
                 screen.park_mouse()
                 if screen.is_empty(scroll_slot):
-                    print(f"Slot {scroll_slot}'daki scroll bitti. Duruyor.")
+                    if reopen and not anvil_visible(cfg, screen):
+                        print("Anvil acik gorunmuyor (acilamadi ya da scroll bitti). Duruyor.")
+                    else:
+                        print(f"Slot {scroll_slot}'daki scroll bitti. Duruyor.")
                     return
 
                 if listener:
                     listener.drain()
                 do_upgrade(cfg, ctl, slot, scroll_slot)
-                result, source, item = resolve_result(cfg, ctl, screen, slot, listener)
+                if reopen:
+                    # Sonucu bekleme: ESC ile kapat, hemen yeniden ac
+                    close_anvil(cfg, ctl)
+                    open_anvil(cfg, ctl)
+                    if not ensure_anvil_open(cfg, ctl, screen, tries=1):
+                        print("Anvil yeniden acilamadi. NPC/menu noktasi veya kamera degismis olabilir. Duruyor.")
+                        return
+                result, source, item = resolve_result(cfg, ctl, screen, slot, listener, reopened=reopen)
 
                 if result.startswith("error:"):
                     print(f"Slot {slot:2d}: sunucu upgrade'i reddetti ({result[6:]}). Duruyor.")
@@ -768,6 +902,35 @@ def calibrate() -> None:
     print("Simdi test et:  python upgrade_macro.py check --hover")
 
 
+def calibrate_npc() -> None:
+    cfg = load_config()
+    ro = cfg["reopen"]
+    print("=== Anvil NPC kalibrasyonu ===")
+    print("Karakter anvil'in yaninda, anvil penceresi KAPALI olsun. Kamerayi oynatma;")
+    print("makro calisirken de kamera ayni durmali. F12 = iptal.\n")
+    ro["npc"] = wait_key("1) Fareyi anvil NPC'sinin ustune getir")
+    print("   Simdi anvil'e kendin SAG TIKLA, menu acilsin.")
+    ro["menu"] = wait_key("2) Menudeki 'Upgrade Item' seceneginin ustune gel")
+    ro["esc_count"] = ask("Anvil penceresini kapatmak icin kac kez ESC gerekiyor?", int(ro["esc_count"]))
+    ro["enabled"] = True
+    save_config(cfg)
+    print("Kaydedildi.\n")
+
+    print("Test: menuyu kapat (ESC) ve anvil penceresi kapaliyken F8'e bas; makro anvil'i acacak. Atlamak icin F12.")
+    if wait_confirm():
+        ctl = Control()
+        open_anvil(cfg, ctl)
+        print("Anvil penceresi acildi mi? F8 = evet, F12 = hayir")
+        if wait_confirm():
+            save_anvil_signature(cfg)
+            print(f"   'Anvil acik' goruntusu kaydedildi ({ANVIL_SIG_PATH.name}).")
+            close_anvil(cfg, ctl)
+            print("Tamam. Makro her denemeden sonra anvil'i ESC ile kapatip yeniden acacak.")
+        else:
+            print("Noktalar veya beklemeler yanlis olabilir; calibrate-npc'yi tekrarla ya da "
+                  "config.json > reopen.after_npc / after_menu degerlerini artir.")
+
+
 def check(hover: bool) -> None:
     cfg = load_config()
     screen = Screen(cfg)
@@ -886,17 +1049,22 @@ def main() -> None:
     r.add_argument("--packet", action="store_true",
                    help="sonucu ag paketinden dogrula (TShark gerekir)")
     r.add_argument("-i", "--interface", help="TShark ag arayuzu numarasi (config'e kaydedilir)")
+    r.add_argument("--no-reopen", action="store_true",
+                   help="anvil dongusunu kapat (ESC + yeniden acma yapma)")
+    sub.add_parser("calibrate-npc", help="anvil NPC'si ve 'Upgrade Item' noktasini kaydet")
     ls = sub.add_parser("listen", help="upgrade sonuc paketlerini ve paket durumunu goster")
     ls.add_argument("--debug", action="store_true", help="tum paket ozetlerini upgrade_debug.log'a yaz")
     ls.add_argument("-i", "--interface", help="TShark ag arayuzu numarasi (config'e kaydedilir)")
     sub.add_parser("interfaces", help="TShark ag arayuzlerini listele")
     a = p.parse_args()
 
-    if a.cmd in ("calibrate", "check", "run", "listen"):
+    if a.cmd in ("calibrate", "calibrate-npc", "check", "run", "listen"):
         ensure_admin()
 
     if a.cmd == "calibrate":
         calibrate()
+    elif a.cmd == "calibrate-npc":
+        calibrate_npc()
     elif a.cmd == "check":
         check(a.hover)
     elif a.cmd == "listen":
@@ -917,7 +1085,8 @@ def main() -> None:
             target = ask("Hedef seviye (+)?", 7)
         if interactive and not packet:
             packet = ask("Sonuc paketle dogrulansin mi? (e/h)", "e").lower().startswith("e")
-        run(cfg, slots, start, target, a.countdown, packet, count)
+        reopen = bool(cfg["reopen"].get("enabled")) and not a.no_reopen
+        run(cfg, slots, start, target, a.countdown, packet, count, reopen)
 
 
 if __name__ == "__main__":
