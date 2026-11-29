@@ -73,6 +73,13 @@ python upgrade_macro.py hizli --slots 1-10,15
 | F6 / F7 | Yavaslat (+%25) / hizlandir (-%20); ayar `config.json > hizli.scale` olarak kaydedilir |
 | F12 | Cik |
 
+- Bu tuslar Windows'ta yakalanir ve **oyuna iletilmez** (F9 artik oyunda kamerayi degistirmez). Degistirmek icin
+  `config.json > hizli_tuslar`, ornek: `{"run": "f8", "stop": "pause", "slower": "f6", "faster": "f7", "quit": "f12"}`.
+- `hizli --izle`: her adimi konsola yazar (NPC'ye sag tik, Upgrade Item, Item: slot 3 ...) ve adimlar arasinda
+  1 sn bekler. Once bununla dogru yerlere tiklandigini kontrol et.
+- Kamera donmesini onlemek icin imlec gittikten sonra ~2 kare beklenip tiklanir, biraktiktan sonra 1 kare beklenir;
+  F7 bu alt sinirlarin altina inemez.
+
 - Ekran okumadigi icin item'larin **1. slottan itibaren sirali** dizildigini varsayar, scroll slotunu atlar.
   Yanan item'in bos kalan slotuna da tiklanir (zararsiz).
 - Tur anvil **kapaliyken** baslar ve kapali biter.

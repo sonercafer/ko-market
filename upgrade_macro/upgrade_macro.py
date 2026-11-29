@@ -455,23 +455,21 @@ class Control:
         self.paused = threading.Event()
 
     def start(self) -> None:
-        from pynput import keyboard
+        from fast_mode import start_hotkeys
 
-        def on_press(key):
-            if key == keyboard.Key.f12:
-                self.stop.set()
-                print("\n[F12] Durduruluyor...")
-            elif key == keyboard.Key.f9:
-                if self.paused.is_set():
-                    self.paused.clear()
-                    print("\n[F9] Devam")
-                else:
-                    self.paused.set()
-                    print("\n[F9] Duraklatildi (devam icin F9)")
+        def stop():
+            self.stop.set()
+            print("\n[F12] Durduruluyor...")
 
-        listener = keyboard.Listener(on_press=on_press)
-        listener.daemon = True
-        listener.start()
+        def pause():
+            if self.paused.is_set():
+                self.paused.clear()
+                print("\n[F9] Devam")
+            else:
+                self.paused.set()
+                print("\n[F9] Duraklatildi (devam icin F9)")
+
+        start_hotkeys({"f12": stop, "f9": pause})
 
     def check(self) -> None:
         if self.stop.is_set():
@@ -626,19 +624,10 @@ def resolve_result(cfg: dict, ctl: Control, screen: Screen, slot: int,
 
 
 def wait_confirm() -> bool:
-    """Oyundayken F8 = onay, F12 = iptal."""
-    from pynput import keyboard
+    """Oyundayken F8 = onay, F12 = iptal (tuslar oyuna iletilmez)."""
+    from fast_mode import wait_for_keys
 
-    res = {}
-
-    def on_press(key):
-        if key in (keyboard.Key.f8, keyboard.Key.f12):
-            res["ok"] = key == keyboard.Key.f8
-            return False
-
-    with keyboard.Listener(on_press=on_press) as listener:
-        listener.join()
-    return res.get("ok", False)
+    return wait_for_keys(["f8", "f12"]) == "f8"
 
 
 def select_slots(cfg: dict, screen: Screen, count: int) -> list[int]:
@@ -852,27 +841,13 @@ def run(cfg: dict, slots: list[int] | None, start: int, target: int, countdown: 
 # Kalibrasyon ve test
 # --------------------------------------------------------------------------- #
 def wait_key(prompt: str, allow_skip: bool = False):
-    from pynput import keyboard
+    from fast_mode import wait_for_keys
 
     print(prompt + ("  [F8 = kaydet, F7 = atla]" if allow_skip else "  [F8 = kaydet]"))
-    pressed = {}
-
-    def on_press(key):
-        if key == keyboard.Key.f8:
-            pressed["k"] = "cap"
-            return False
-        if allow_skip and key == keyboard.Key.f7:
-            pressed["k"] = "skip"
-            return False
-        if key == keyboard.Key.f12:
-            pressed["k"] = "abort"
-            return False
-
-    with keyboard.Listener(on_press=on_press) as listener:
-        listener.join()
-    if pressed.get("k") == "abort":
+    key = wait_for_keys(["f8", "f12"] + (["f7"] if allow_skip else []))
+    if key == "f12":
         sys.exit("Kalibrasyon iptal.")
-    if pressed.get("k") == "skip":
+    if key == "f7":
         print("   atlandi")
         return None
     pos = gui().position()
@@ -1075,7 +1050,7 @@ def listen(debug: bool, interface: str | None) -> None:
         w.stop()
 
 
-def hizli(count: int | None, slots_text: str | None) -> None:
+def hizli(count: int | None, slots_text: str | None, watch: bool = False) -> None:
     from fast_mode import FastRunner
 
     cfg = load_config()
@@ -1094,7 +1069,7 @@ def hizli(count: int | None, slots_text: str | None) -> None:
         slots = [s_ for s_ in range(1, INV_SLOTS + 1) if s_ not in scroll_slots][:count]
     if not slots:
         sys.exit("Basilacak slot yok.")
-    FastRunner(cfg, slots, slot_center, save_config).loop()
+    FastRunner(cfg, slots, slot_center, save_config, watch).loop()
 
 
 def main() -> None:
@@ -1122,6 +1097,8 @@ def main() -> None:
     hz = sub.add_parser("hizli", help="en hizli mod: ekran goruntusu/ag yok, F8 ile her item'a birer kez")
     hz.add_argument("--count", type=int, help="kac item (1. slottan itibaren, scroll slotu atlanir)")
     hz.add_argument("--slots", help="slotlari elle ver, ornek: 1-12 veya 1-5,9")
+    hz.add_argument("--izle", action="store_true",
+                    help="yavas izleme: her adimi yazar ve adimlar arasinda 1 sn bekler")
     ls = sub.add_parser("listen", help="upgrade sonuc paketlerini ve paket durumunu goster")
     ls.add_argument("--debug", action="store_true", help="tum paket ozetlerini upgrade_debug.log'a yaz")
     ls.add_argument("-i", "--interface", help="TShark ag arayuzu numarasi (config'e kaydedilir)")
@@ -1142,7 +1119,7 @@ def main() -> None:
     elif a.cmd == "interfaces":
         show_interfaces()
     elif a.cmd == "hizli":
-        hizli(a.count, a.slots)
+        hizli(a.count, a.slots, a.izle)
     else:
         cfg = load_config()
         apply_interface(cfg, a.interface)
